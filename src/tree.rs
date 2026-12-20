@@ -9,6 +9,28 @@ use std::time::SystemTime;
 #[derive(Debug, Deserialize)]
 struct RawTree {
     nodes: HashMap<String, RawNode>,
+    #[serde(default)]
+    groups: Vec<Option<RawGroup>>,
+    #[serde(default)]
+    constants: Option<RawConstants>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawGroup {
+    #[serde(default)]
+    x: f64,
+    #[serde(default)]
+    y: f64,
+    #[serde(default)]
+    nodes: Vec<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawConstants {
+    #[serde(default, rename = "orbitRadii")]
+    orbit_radii: Vec<f64>,
+    #[serde(default, rename = "skillsPerOrbit")]
+    skills_per_orbit: Vec<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -19,14 +41,26 @@ struct RawNode {
     name: Option<String>,
     #[serde(default)]
     stats: Vec<String>,
+    #[serde(default)]
+    orbit: Option<usize>,
+    #[serde(default, rename = "orbitIndex")]
+    orbit_index: Option<u32>,
     #[serde(default, rename = "isNotable")]
     is_notable: bool,
     #[serde(default, rename = "isKeystone")]
     is_keystone: bool,
     #[serde(default, rename = "isJewelSocket")]
     is_jewel_socket: bool,
+    #[serde(default, rename = "isOnlyImage")]
+    is_only_image: bool,
     #[serde(default, rename = "ascendancyName")]
     ascendancy_name: Option<String>,
+    #[serde(default)]
+    recipe: Vec<String>,
+    #[serde(default, rename = "isSwitchable")]
+    is_switchable: bool,
+    #[serde(default)]
+    options: Option<serde_json::Value>,
     #[serde(default)]
     connections: Vec<RawConn>,
 }
@@ -36,14 +70,69 @@ struct RawConn {
     id: u32,
 }
 
+#[derive(Debug, Clone)]
+struct SwitchOption {
+    name: Option<String>,
+    stats: Vec<String>,
+}
+
 #[derive(Debug)]
 struct TreeNode {
     name: Option<String>,
     stats: Vec<String>,
+    x: Option<f64>,
+    y: Option<f64>,
     is_notable: bool,
     is_keystone: bool,
     is_jewel_socket: bool,
+    is_only_image: bool,
     ascendancy_name: Option<String>,
+    recipe: Vec<String>,
+    class_variants: HashMap<String, SwitchOption>,
+}
+
+impl TreeNode {
+    fn resolve_variant(
+        &self,
+        ascendancy_lower: Option<&str>,
+        class_lower: Option<&str>,
+    ) -> Option<&SwitchOption> {
+        if let Some(asc) = ascendancy_lower
+            && let Some(opt) = self.class_variants.get(asc)
+        {
+            return Some(opt);
+        }
+        if let Some(cls) = class_lower
+            && let Some(opt) = self.class_variants.get(cls)
+        {
+            return Some(opt);
+        }
+        None
+    }
+
+    fn resolved_name(
+        &self,
+        ascendancy_lower: Option<&str>,
+        class_lower: Option<&str>,
+    ) -> Option<&str> {
+        if let Some(opt) = self.resolve_variant(ascendancy_lower, class_lower)
+            && let Some(ref name) = opt.name
+        {
+            return Some(name.as_str());
+        }
+        self.name.as_deref()
+    }
+
+    fn resolved_stats(
+        &self,
+        ascendancy_lower: Option<&str>,
+        class_lower: Option<&str>,
+    ) -> &[String] {
+        if let Some(opt) = self.resolve_variant(ascendancy_lower, class_lower) {
+            return &opt.stats;
+        }
+        &self.stats
+    }
 }
 
 #[derive(Debug)]
@@ -71,6 +160,8 @@ pub struct ResolvedNode {
     pub id: u32,
     pub name: String,
     pub stats: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub anoint_recipe: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -104,6 +195,24 @@ fn load_tree_cached(path: &Path) -> Result<Arc<CachedTree>, String> {
     let raw: RawTree =
         serde_json::from_str(&raw_str).map_err(|e| format!("Failed to parse tree.json: {}", e))?;
 
+    let orbit_radii = raw
+        .constants
+        .as_ref()
+        .map(|c| c.orbit_radii.clone())
+        .unwrap_or_default();
+    let skills_per_orbit = raw
+        .constants
+        .as_ref()
+        .map(|c| c.skills_per_orbit.clone())
+        .unwrap_or_default();
+
+    let mut group_pos_by_node: HashMap<u32, (f64, f64)> = HashMap::new();
+    for g in raw.groups.into_iter().flatten() {
+        for nid in g.nodes {
+            group_pos_by_node.insert(nid, (g.x, g.y));
+        }
+    }
+
     let mut nodes: HashMap<u32, TreeNode> = HashMap::with_capacity(raw.nodes.len());
     let mut adj: HashMap<u32, Vec<u32>> = HashMap::with_capacity(raw.nodes.len());
 
@@ -115,15 +224,56 @@ fn load_tree_cached(path: &Path) -> Result<Arc<CachedTree>, String> {
             adj.entry(id).or_default().push(c.id);
             adj.entry(c.id).or_default().push(id);
         }
+        let (x, y) = if let Some(&(gx, gy)) = group_pos_by_node.get(&id) {
+            let orb = node.orbit.unwrap_or(0);
+            let oidx = node.orbit_index.unwrap_or(0);
+            let r = orbit_radii.get(orb).copied().unwrap_or(0.0);
+            let spo = skills_per_orbit.get(orb).copied().unwrap_or(1).max(1);
+            let angle = 2.0 * std::f64::consts::PI * (oidx as f64) / (spo as f64);
+            (Some(gx + r * angle.sin()), Some(gy - r * angle.cos()))
+        } else {
+            (None, None)
+        };
+        let mut class_variants = HashMap::new();
+        if node.is_switchable
+            && let Some(serde_json::Value::Object(map)) = node.options
+        {
+            for (cls_key, val) in map {
+                if let Some(obj) = val.as_object() {
+                    let opt_name = obj.get("name").and_then(|v| v.as_str()).map(str::to_string);
+                    let opt_stats = obj
+                        .get("stats")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|v| v.as_str().map(str::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    class_variants.insert(
+                        cls_key.to_lowercase(),
+                        SwitchOption {
+                            name: opt_name,
+                            stats: opt_stats,
+                        },
+                    );
+                }
+            }
+        }
         nodes.insert(
             id,
             TreeNode {
                 name: node.name,
                 stats: node.stats,
+                x,
+                y,
                 is_notable: node.is_notable,
                 is_keystone: node.is_keystone,
                 is_jewel_socket: node.is_jewel_socket,
+                is_only_image: node.is_only_image,
                 ascendancy_name: node.ascendancy_name,
+                recipe: node.recipe,
+                class_variants,
             },
         );
     }
@@ -139,6 +289,8 @@ fn load_tree_cached(path: &Path) -> Result<Arc<CachedTree>, String> {
 
 pub(crate) fn resolve_node_names(
     node_ids: &[u32],
+    class_name: Option<&str>,
+    ascendancy: Option<&str>,
     explicit_tree_path: Option<&str>,
 ) -> HashMap<u32, String> {
     let Ok(tree_path) = find_tree_json(explicit_tree_path) else {
@@ -147,12 +299,20 @@ pub(crate) fn resolve_node_names(
     let Ok(tree) = load_tree_cached(&tree_path) else {
         return HashMap::new();
     };
+    let cls_low = class_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
+    let asc_low = ascendancy
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
     let mut out = HashMap::new();
     for &id in node_ids {
         if let Some(n) = tree.nodes.get(&id)
-            && let Some(ref name) = n.name
+            && let Some(name) = n.resolved_name(asc_low.as_deref(), cls_low.as_deref())
         {
-            out.insert(id, name.clone());
+            out.insert(id, name.to_string());
         }
     }
     out
@@ -163,9 +323,19 @@ pub fn resolve_passive_tree(
     search_query: Option<&str>,
     max_hops: usize,
     explicit_tree_path: Option<&str>,
+    class_name: Option<&str>,
+    ascendancy: Option<&str>,
 ) -> Result<ResolvedTreeReport, String> {
     let tree_path = find_tree_json(explicit_tree_path)?;
     let tree = load_tree_cached(&tree_path)?;
+    let cls_low = class_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
+    let asc_low = ascendancy
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
 
     let allocated_set: HashSet<u32> = node_ids.iter().copied().collect();
     let mut allocated_ascendancies: HashSet<&str> = HashSet::new();
@@ -180,8 +350,14 @@ pub fn resolve_passive_tree(
             }
             let rn = ResolvedNode {
                 id,
-                name: n.name.clone().unwrap_or_else(|| format!("#{}", id)),
-                stats: n.stats.clone(),
+                name: n
+                    .resolved_name(asc_low.as_deref(), cls_low.as_deref())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("#{}", id)),
+                stats: n
+                    .resolved_stats(asc_low.as_deref(), cls_low.as_deref())
+                    .to_vec(),
+                anoint_recipe: Vec::new(),
             };
             if n.is_keystone {
                 allocated_keystones.push(rn);
@@ -211,11 +387,15 @@ pub fn resolve_passive_tree(
         }
         if let Some(neighbors) = tree.adj.get(&u) {
             for &v in neighbors {
-                if let Some(node_v) = tree.nodes.get(&v)
-                    && let Some(ref asc) = node_v.ascendancy_name
-                    && !allocated_ascendancies.contains(asc.as_str())
-                {
-                    continue;
+                if let Some(node_v) = tree.nodes.get(&v) {
+                    if node_v.is_only_image {
+                        continue;
+                    }
+                    if let Some(ref asc) = node_v.ascendancy_name
+                        && !allocated_ascendancies.contains(asc.as_str())
+                    {
+                        continue;
+                    }
                 }
                 if let Entry::Vacant(e) = dist.entry(v) {
                     e.insert(d + 1);
@@ -233,7 +413,8 @@ pub fn resolve_passive_tree(
             let label = tree
                 .nodes
                 .get(&cur)
-                .and_then(|n| n.name.clone())
+                .and_then(|n| n.resolved_name(asc_low.as_deref(), cls_low.as_deref()))
+                .map(str::to_string)
                 .unwrap_or_else(|| format!("#{}", cur));
             chain.push(label);
             if allocated_set.contains(&p) {
@@ -282,15 +463,19 @@ pub fn resolve_passive_tree(
             if !n.is_notable && !n.is_keystone {
                 return None;
             }
-            let name = n.name.clone().unwrap_or_default();
+            let name = n
+                .resolved_name(asc_low.as_deref(), cls_low.as_deref())
+                .unwrap_or_default()
+                .to_string();
+            let stats = n.resolved_stats(asc_low.as_deref(), cls_low.as_deref());
             if let Some(ref needle) = q_low {
                 let name_hit = name.to_lowercase().contains(needle);
-                let stat_hit = n.stats.iter().any(|st| st.to_lowercase().contains(needle));
+                let stat_hit = stats.iter().any(|st| st.to_lowercase().contains(needle));
                 if !name_hit && !stat_hit {
                     return None;
                 }
             }
-            let stat_weight = (n.stats.len().max(1) as f64) + if n.is_keystone { 2.0 } else { 1.0 };
+            let stat_weight = (stats.len().max(1) as f64) + if n.is_keystone { 2.0 } else { 1.0 };
             let vpp = ((stat_weight / (d as f64)) * 100.0).round() / 100.0;
             Some(PathSuggestion {
                 target_id: id,
@@ -300,7 +485,7 @@ pub fn resolve_passive_tree(
                 } else {
                     "Notable".into()
                 },
-                stats: n.stats.clone(),
+                stats: stats.to_vec(),
                 points_needed: d,
                 value_per_point: vpp,
                 path_names: build_path(id),
@@ -311,22 +496,29 @@ pub fn resolve_passive_tree(
     search_matches.truncate(15);
 
     // Global Amulet Instill / Anoint candidates (all unallocated non-ascendancy Notables across the whole tree)
+    let tree_has_recipes = tree.nodes.values().any(|n| !n.recipe.is_empty());
     let mut anoint_candidates: Vec<(usize, ResolvedNode)> = if let Some(ref needle) = q_low {
         tree.nodes
             .iter()
             .filter(|(id, n)| {
                 n.is_notable
                     && !n.is_keystone
+                    && !n.is_only_image
                     && n.ascendancy_name.is_none()
                     && !allocated_set.contains(id)
+                    && (!tree_has_recipes || !n.recipe.is_empty())
             })
             .filter_map(|(&id, n)| {
-                let name = n.name.clone().unwrap_or_default();
+                let name = n
+                    .resolved_name(asc_low.as_deref(), cls_low.as_deref())
+                    .unwrap_or_default()
+                    .to_string();
+                let stats = n.resolved_stats(asc_low.as_deref(), cls_low.as_deref());
                 let mut score = 0usize;
                 if name.to_lowercase().contains(needle) {
                     score += 2;
                 }
-                for st in &n.stats {
+                for st in stats {
                     if st.to_lowercase().contains(needle) {
                         score += 2;
                     }
@@ -343,7 +535,8 @@ pub fn resolve_passive_tree(
                     ResolvedNode {
                         id,
                         name,
-                        stats: n.stats.clone(),
+                        stats: stats.to_vec(),
+                        anoint_recipe: n.recipe.clone(),
                     },
                 ))
             })
@@ -367,6 +560,339 @@ pub fn resolve_passive_tree(
         nearest_jewel_sockets: nearest_jewels,
         search_matches,
         anoint_candidates,
+    })
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct PassiveTreeMapData {
+    pub build_title: String,
+    pub class_name: String,
+    pub ascendancy: String,
+    pub level: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub search: Option<String>,
+    pub allocated_count: usize,
+    pub focus_bounds: [i32; 4], // [min_x, min_y, max_x, max_y]
+    pub nodes: Vec<MapNode>,
+    pub edges: Vec<[u32; 2]>,
+    pub routes: Vec<MapRoute>,
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct MapNode {
+    pub id: u32,
+    pub x: i32,
+    pub y: i32,
+    pub name: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stats: Vec<String>,
+    pub kind: &'static str, // "small" | "notable" | "keystone" | "jewel"
+    pub alloc: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub recipe: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct MapRoute {
+    pub target_id: u32,
+    pub target_name: String,
+    pub kind: String,
+    pub stats: Vec<String>,
+    pub points_needed: usize,
+    pub value_per_point: f64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub anoint_recipe: Vec<String>,
+    pub path_ids: Vec<u32>,
+    pub path_names: Vec<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_passive_tree_map(
+    node_ids: &[u32],
+    build_title: &str,
+    class_name: &str,
+    ascendancy: &str,
+    level: &str,
+    search_query: Option<&str>,
+    max_hops: usize,
+    max_routes: usize,
+    explicit_tree_path: Option<&str>,
+) -> Result<PassiveTreeMapData, String> {
+    let tree_path = find_tree_json(explicit_tree_path)?;
+    let tree = load_tree_cached(&tree_path)?;
+
+    let cls_low = {
+        let s = class_name.trim();
+        if s.is_empty() {
+            None
+        } else {
+            Some(s.to_lowercase())
+        }
+    };
+    let asc_low = {
+        let s = ascendancy.trim();
+        if s.is_empty() {
+            None
+        } else {
+            Some(s.to_lowercase())
+        }
+    };
+
+    let allocated_set: HashSet<u32> = node_ids.iter().copied().collect();
+    let mut allocated_ascendancies: HashSet<&str> = HashSet::new();
+    for &id in &allocated_set {
+        if let Some(n) = tree.nodes.get(&id)
+            && let Some(ref asc) = n.ascendancy_name
+        {
+            allocated_ascendancies.insert(asc.as_str());
+        }
+    }
+
+    // Multi-source BFS from all allocated nodes
+    let mut dist: HashMap<u32, usize> = HashMap::new();
+    let mut parent: HashMap<u32, u32> = HashMap::new();
+    let mut q: VecDeque<u32> = VecDeque::new();
+    for &id in &allocated_set {
+        dist.insert(id, 0);
+        q.push_back(id);
+    }
+
+    let limit = max_hops.clamp(1, 20);
+    while let Some(u) = q.pop_front() {
+        let d = dist[&u];
+        if d >= limit {
+            continue;
+        }
+        if let Some(neighbors) = tree.adj.get(&u) {
+            for &v in neighbors {
+                if let Some(node_v) = tree.nodes.get(&v) {
+                    if node_v.is_only_image {
+                        continue;
+                    }
+                    if let Some(ref asc) = node_v.ascendancy_name
+                        && !allocated_ascendancies.contains(asc.as_str())
+                    {
+                        continue;
+                    }
+                }
+                if let Entry::Vacant(e) = dist.entry(v) {
+                    e.insert(d + 1);
+                    parent.insert(v, u);
+                    q.push_back(v);
+                }
+            }
+        }
+    }
+
+    let build_path_ids = |target: u32| -> Vec<u32> {
+        let mut chain = Vec::new();
+        let mut cur = target;
+        while let Some(&p) = parent.get(&cur) {
+            chain.push(cur);
+            if allocated_set.contains(&p) {
+                chain.push(p);
+                break;
+            }
+            cur = p;
+        }
+        chain.reverse();
+        chain
+    };
+
+    let q_low = search_query
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
+
+    let mut routes: Vec<MapRoute> = dist
+        .iter()
+        .filter(|(id, d)| **d > 0 && !allocated_set.contains(id))
+        .filter_map(|(&id, &d)| {
+            let n = tree.nodes.get(&id)?;
+            if (!n.is_notable && !n.is_keystone && !n.is_jewel_socket)
+                || n.ascendancy_name.is_some()
+            {
+                return None;
+            }
+            // Skip jewel sockets unless specifically searched
+            if n.is_jewel_socket
+                && q_low
+                    .as_deref()
+                    .map(|q| !q.contains("jewel"))
+                    .unwrap_or(true)
+            {
+                return None;
+            }
+            let name = n
+                .resolved_name(asc_low.as_deref(), cls_low.as_deref())
+                .unwrap_or_default()
+                .to_string();
+            let stats = n.resolved_stats(asc_low.as_deref(), cls_low.as_deref());
+            if let Some(ref needle) = q_low {
+                let name_hit = name.to_lowercase().contains(needle);
+                let stat_hit = stats.iter().any(|st| st.to_lowercase().contains(needle));
+                if !name_hit && !stat_hit {
+                    return None;
+                }
+            }
+            let stat_weight = (stats.len().max(1) as f64) + if n.is_keystone { 2.0 } else { 1.0 };
+            let vpp = ((stat_weight / (d as f64)) * 100.0).round() / 100.0;
+            let path_ids = build_path_ids(id);
+            let path_names: Vec<String> = path_ids
+                .iter()
+                .skip(1)
+                .map(|&pid| {
+                    tree.nodes
+                        .get(&pid)
+                        .and_then(|pn| pn.resolved_name(asc_low.as_deref(), cls_low.as_deref()))
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("#{}", pid))
+                })
+                .collect();
+            Some(MapRoute {
+                target_id: id,
+                target_name: name,
+                kind: if n.is_keystone {
+                    "Keystone".into()
+                } else if n.is_jewel_socket {
+                    "JewelSocket".into()
+                } else {
+                    "Notable".into()
+                },
+                stats: stats.to_vec(),
+                points_needed: d,
+                value_per_point: vpp,
+                anoint_recipe: n.recipe.clone(),
+                path_ids,
+                path_names,
+            })
+        })
+        .collect();
+
+    routes.sort_by(|a, b| {
+        a.points_needed
+            .cmp(&b.points_needed)
+            .then_with(|| b.value_per_point.total_cmp(&a.value_per_point))
+            .then_with(|| a.target_id.cmp(&b.target_id))
+    });
+    routes.truncate(max_routes.clamp(1, 10));
+
+    // Focus bounding box around main-tree (non-ascendancy) allocated nodes + route nodes
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+
+    let mut must_include: HashSet<u32> = HashSet::new();
+    for &id in &allocated_set {
+        if let Some(n) = tree.nodes.get(&id)
+            && n.ascendancy_name.is_none()
+            && let (Some(x), Some(y)) = (n.x, n.y)
+        {
+            must_include.insert(id);
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+    }
+    for r in &routes {
+        for &pid in &r.path_ids {
+            if let Some(n) = tree.nodes.get(&pid)
+                && n.ascendancy_name.is_none()
+                && let (Some(x), Some(y)) = (n.x, n.y)
+            {
+                must_include.insert(pid);
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+
+    if !min_x.is_finite() {
+        min_x = -2000.0;
+        min_y = -2000.0;
+        max_x = 2000.0;
+        max_y = 2000.0;
+    }
+
+    let pad_x = 2400.0;
+    let pad_y = 1800.0;
+    let bx0 = min_x - pad_x;
+    let by0 = min_y - pad_y;
+    let bx1 = max_x + pad_x;
+    let by1 = max_y + pad_y;
+
+    let mut included_ids: HashSet<u32> = HashSet::new();
+    let mut map_nodes: Vec<MapNode> = Vec::new();
+    for (&id, n) in &tree.nodes {
+        if n.is_only_image || n.ascendancy_name.is_some() {
+            continue;
+        }
+        let (Some(x), Some(y)) = (n.x, n.y) else {
+            continue;
+        };
+        if must_include.contains(&id) || (x >= bx0 && x <= bx1 && y >= by0 && y <= by1) {
+            included_ids.insert(id);
+            let kind = if n.is_keystone {
+                "keystone"
+            } else if n.is_notable {
+                "notable"
+            } else if n.is_jewel_socket {
+                "jewel"
+            } else {
+                "small"
+            };
+            map_nodes.push(MapNode {
+                id,
+                x: x.round() as i32,
+                y: y.round() as i32,
+                name: n
+                    .resolved_name(asc_low.as_deref(), cls_low.as_deref())
+                    .unwrap_or("")
+                    .to_string(),
+                stats: n
+                    .resolved_stats(asc_low.as_deref(), cls_low.as_deref())
+                    .to_vec(),
+                kind,
+                alloc: allocated_set.contains(&id),
+                recipe: n.recipe.clone(),
+            });
+        }
+    }
+    map_nodes.sort_by_key(|n| n.id);
+
+    let mut edge_set: HashSet<(u32, u32)> = HashSet::new();
+    for &u in &included_ids {
+        if let Some(neighbors) = tree.adj.get(&u) {
+            for &v in neighbors {
+                if u < v && included_ids.contains(&v) {
+                    edge_set.insert((u, v));
+                }
+            }
+        }
+    }
+    let mut edges: Vec<[u32; 2]> = edge_set.into_iter().map(|(u, v)| [u, v]).collect();
+    edges.sort();
+
+    Ok(PassiveTreeMapData {
+        build_title: build_title.to_string(),
+        class_name: class_name.to_string(),
+        ascendancy: ascendancy.to_string(),
+        level: level.to_string(),
+        search: q_low,
+        allocated_count: node_ids.len(),
+        focus_bounds: [
+            (min_x - 500.0).round() as i32,
+            (min_y - 500.0).round() as i32,
+            (max_x + 500.0).round() as i32,
+            (max_y + 500.0).round() as i32,
+        ],
+        nodes: map_nodes,
+        edges,
+        routes,
     })
 }
 
@@ -472,8 +998,15 @@ mod tests {
         let path = std::env::temp_dir().join("poe2_mcp_test_tree.json");
         fs::write(&path, tree_json).unwrap();
 
-        let report =
-            resolve_passive_tree(&[1], Some("Lightning"), 5, Some(path.to_str().unwrap())).unwrap();
+        let report = resolve_passive_tree(
+            &[1],
+            Some("Lightning"),
+            5,
+            Some(path.to_str().unwrap()),
+            None,
+            None,
+        )
+        .unwrap();
         let _ = fs::remove_file(&path);
 
         assert_eq!(report.nearest_jewel_sockets.len(), 1);
@@ -485,5 +1018,92 @@ mod tests {
         assert!(report.search_matches[0].value_per_point > 0.0);
         assert_eq!(report.anoint_candidates.len(), 1);
         assert_eq!(report.anoint_candidates[0].name, "Lightning Rod");
+    }
+
+    #[test]
+    fn resolve_passive_tree_applies_class_switchable_variants() {
+        let tree_json = r#"{
+            "nodes": {
+                "1": { "skill": 1, "name": "Start", "connections": [{"id": 2}] },
+                "2": {
+                    "skill": 2,
+                    "name": "Essence of the Mountain",
+                    "isNotable": true,
+                    "isSwitchable": true,
+                    "recipe": ["Paranoia", "Greed", "Isolation"],
+                    "stats": ["Gain 5% of Damage as Extra Cold Damage"],
+                    "options": {
+                        "Shadow": {
+                            "id": 53204,
+                            "name": "Paralysed in Fear",
+                            "stats": ["20% increased Blind Duration", "Enemies are Intimidated for 4 seconds when you Immobilise them"]
+                        },
+                        "Abyssal Lich": {
+                            "id": 99999,
+                            "name": "Abyssal Variant",
+                            "stats": ["25% increased Chaos Damage"]
+                        }
+                    },
+                    "connections": []
+                }
+            }
+        }"#;
+
+        let path = std::env::temp_dir().join("poe2_mcp_test_switchable_tree.json");
+        fs::write(&path, tree_json).unwrap();
+
+        let shadow_report = resolve_passive_tree(
+            &[1],
+            Some("Blind"),
+            3,
+            Some(path.to_str().unwrap()),
+            Some("Shadow"),
+            Some("Infiltrator"),
+        )
+        .unwrap();
+        let lich_report = resolve_passive_tree(
+            &[1],
+            Some("Chaos"),
+            3,
+            Some(path.to_str().unwrap()),
+            Some("Witch"),
+            Some("Abyssal Lich"),
+        )
+        .unwrap();
+        let monk_report = resolve_passive_tree(
+            &[1],
+            Some("Cold"),
+            3,
+            Some(path.to_str().unwrap()),
+            Some("Monk"),
+            None,
+        )
+        .unwrap();
+        let _ = fs::remove_file(&path);
+
+        assert_eq!(shadow_report.search_matches.len(), 1);
+        assert_eq!(
+            shadow_report.search_matches[0].target_name,
+            "Paralysed in Fear"
+        );
+        assert!(
+            shadow_report.search_matches[0]
+                .stats
+                .iter()
+                .any(|s| s.contains("Intimidated"))
+        );
+        assert_eq!(
+            shadow_report.anoint_candidates[0].anoint_recipe,
+            vec!["Paranoia", "Greed", "Isolation"]
+        );
+
+        assert_eq!(lich_report.search_matches.len(), 1);
+        assert_eq!(lich_report.search_matches[0].target_name, "Abyssal Variant");
+
+        assert_eq!(monk_report.search_matches.len(), 1);
+        assert_eq!(
+            monk_report.search_matches[0].target_name,
+            "Essence of the Mountain"
+        );
     }
 }

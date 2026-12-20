@@ -518,7 +518,12 @@ pub(crate) fn diff_build_summaries(
             .chain(removed_ids.iter())
             .filter_map(|s| s.parse::<u32>().ok())
             .collect();
-        tree::resolve_node_names(&numeric_ids, None)
+        tree::resolve_node_names(
+            &numeric_ids,
+            Some(after.class_name.as_str()),
+            Some(after.ascendancy.as_str()),
+            None,
+        )
     } else {
         HashMap::new()
     };

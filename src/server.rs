@@ -7,8 +7,8 @@ use rmcp::{
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
     model::{
         CallToolResult, ContentBlock, GetPromptRequestParams, GetPromptResponse, GetPromptResult,
-        Implementation, ListPromptsResult, ListResourcesResult, PaginatedRequestParams, Prompt,
-        PromptArgument, PromptMessage, ReadResourceRequestParams, ReadResourceResponse,
+        Implementation, ListPromptsResult, ListResourcesResult, MetaObject, PaginatedRequestParams,
+        Prompt, PromptArgument, PromptMessage, ReadResourceRequestParams, ReadResourceResponse,
         ReadResourceResult, Resource, ResourceContents, Role, ServerCapabilities, ServerConfig,
     },
     service::RequestContext,
@@ -16,6 +16,22 @@ use rmcp::{
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ExportPassiveTreeMapParams {
+    /// Optional pobb.in URL, PoB2 export code, or local XML path (omit for newest local PoB2 build).
+    pub pob_input: Option<String>,
+    /// Optional keyword to filter recommended passive paths (e.g. 'Lightning', 'Cold', 'Blind', 'Life', 'Evasion').
+    pub search: Option<String>,
+    /// Maximum passive points away to search for recommended routes (default 6, max 20).
+    pub max_hops: Option<usize>,
+    /// Maximum number of recommended routes to highlight on the map (default 6, max 10).
+    pub max_routes: Option<usize>,
+    /// Optional output path for the standalone offline HTML file (defaults to %LOCALAPPDATA%/poe2-mcp/passive-tree.html).
+    pub output_path: Option<String>,
+    /// Optional explicit path to PoB2 tree.json (overrides POB2_TREE_JSON and auto-detection).
+    pub tree_path: Option<String>,
+}
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct AuditBuildParams {
@@ -73,6 +89,8 @@ pub struct ResolvePassiveTreeParams {
     pub max_hops: Option<usize>,
     /// Optional explicit path to PoB2 tree.json (overrides POB2_TREE_JSON and auto-detection).
     pub tree_path: Option<String>,
+    /// Optional character class name (e.g. 'Shadow', 'Monk', 'Ranger') to resolve class-specific switchable starting nodes. Auto-detected when using pob_input.
+    pub class_name: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -159,6 +177,8 @@ pub struct SearchTradeParams {
     pub min_movement_speed: Option<i32>,
     /// Optional arbitrary Trade2 mod filters resolved dynamically via /api/trade2/data/stats (e.g. [{"text": "to Level of all Minion Skills", "min": 2}]).
     pub custom_mods: Option<Vec<CustomModFilterParam>>,
+    /// Optional maximum required character level (useful while leveling through campaign).
+    pub max_req_level: Option<u32>,
     /// Maximum price in Exalted Orbs.
     pub max_price_exalted: Option<f64>,
     /// Maximum price in Divine Orbs (takes priority over max_price_exalted).
@@ -291,9 +311,24 @@ where
 #[tool_router]
 impl Poe2Server {
     pub fn new() -> Self {
-        Self {
-            tool_router: Self::tool_router(),
+        let mut tool_router = Self::tool_router();
+        if let Some(route) = tool_router.map.get_mut("export_passive_tree_map") {
+            let mut meta = serde_json::Map::new();
+            meta.insert(
+                "ui".into(),
+                serde_json::json!({ "resourceUri": dashboard::PASSIVE_TREE_APP_URI }),
+            );
+            meta.insert(
+                "com.google.antigravity/ui".into(),
+                serde_json::json!({
+                    "entrypoints": [
+                        { "type": "aux_pane", "title": "PoE 2 Passive Tree" }
+                    ]
+                }),
+            );
+            route.attr.meta = Some(MetaObject(meta));
         }
+        Self { tool_router }
     }
 
     #[tool(
@@ -403,21 +438,42 @@ impl Poe2Server {
     ) -> Result<CallToolResult, ErrorData> {
         run_blocking_json("resolve_passive_tree", move || {
             let max_hops = params.max_hops.unwrap_or(8);
-            let node_ids: Vec<u32> = if let Some(ids) = params.node_ids {
-                ids
-            } else {
-                let env_dir = std::env::var("POB2_BUILDS_DIR").ok();
-                let b = pob::decode_pob2(params.pob_input.as_deref(), env_dir.as_deref())?;
-                b.passive_nodes
-                    .iter()
-                    .filter_map(|s| s.parse::<u32>().ok())
-                    .collect()
-            };
+            let (node_ids, class_name, ascendancy): (Vec<u32>, Option<String>, Option<String>) =
+                if let Some(ids) = params.node_ids {
+                    (ids, params.class_name, None)
+                } else {
+                    let env_dir = std::env::var("POB2_BUILDS_DIR").ok();
+                    let b = pob::decode_pob2(params.pob_input.as_deref(), env_dir.as_deref())?;
+                    let ids = b
+                        .passive_nodes
+                        .iter()
+                        .filter_map(|s| s.parse::<u32>().ok())
+                        .collect();
+                    let cls = params.class_name.or_else(|| {
+                        let c = b.class_name.trim();
+                        if c.is_empty() {
+                            None
+                        } else {
+                            Some(c.to_string())
+                        }
+                    });
+                    let asc = {
+                        let a = b.ascendancy.trim();
+                        if a.is_empty() {
+                            None
+                        } else {
+                            Some(a.to_string())
+                        }
+                    };
+                    (ids, cls, asc)
+                };
             tree::resolve_passive_tree(
                 &node_ids,
                 params.search.as_deref(),
                 max_hops,
                 params.tree_path.as_deref(),
+                class_name.as_deref(),
+                ascendancy.as_deref(),
             )
         })
         .await
@@ -548,6 +604,7 @@ impl Poe2Server {
                         max: m.max,
                     })
                     .collect(),
+                max_req_level: params.max_req_level,
                 max_price_exalted: params.max_price_exalted,
                 max_price_divine: params.max_price_divine,
                 online_only: params.online_only.unwrap_or(true),
@@ -721,6 +778,68 @@ impl Poe2Server {
     }
 
     #[tool(
+        description = "Generate an interactive Path of Exile 2 Passive Tree map (renders inline/side-pane as an MCP App UI and also writes a standalone offline HTML file) showing all allocated nodes, class-specific switchable variants, pan/zoom, hover tooltips, and numbered color-coded upgrade routes for your next passive points.",
+        annotations(read_only_hint = false, open_world_hint = false)
+    )]
+    async fn export_passive_tree_map(
+        &self,
+        Parameters(params): Parameters<ExportPassiveTreeMapParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let started = std::time::Instant::now();
+        tracing::info!(tool = "export_passive_tree_map", "executing tool");
+        let res = tokio::task::spawn_blocking(move || {
+            let env_dir = std::env::var("POB2_BUILDS_DIR").ok();
+            dashboard::export_passive_tree_map(
+                params.pob_input.as_deref(),
+                params.search.as_deref(),
+                params.max_hops.unwrap_or(6),
+                params.max_routes.unwrap_or(6),
+                params.output_path.as_deref(),
+                params.tree_path.as_deref(),
+                env_dir.as_deref(),
+            )
+        })
+        .await
+        .map_err(|e| ErrorData::internal_error(format!("Worker panicked: {}", e), None))?;
+
+        tracing::info!(
+            tool = "export_passive_tree_map",
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            ok = res.is_ok(),
+            "tool finished"
+        );
+
+        match res {
+            Ok(export) => {
+                let summary = serde_json::json!({
+                    "output_path": export.output_path,
+                    "bytes_written": export.bytes_written,
+                    "build_title": export.map_data.build_title,
+                    "allocated_count": export.map_data.allocated_count,
+                    "nodes_rendered": export.map_data.nodes.len(),
+                    "routes": export.map_data.routes,
+                });
+                let text = serde_json::to_string_pretty(&summary).map_err(|e| {
+                    ErrorData::internal_error(format!("Serialization error: {}", e), None)
+                })?;
+                let structured = serde_json::to_value(&export.map_data).map_err(|e| {
+                    ErrorData::internal_error(
+                        format!("Structured serialization error: {}", e),
+                        None,
+                    )
+                })?;
+                let mut result = CallToolResult::success(vec![ContentBlock::text(text)]);
+                result.structured_content = Some(structured);
+                Ok(result)
+            }
+            Err(msg) => {
+                tracing::warn!(tool = "export_passive_tree_map", error = %msg, "tool returned error");
+                Ok(CallToolResult::error(vec![ContentBlock::text(msg)]))
+            }
+        }
+    }
+
+    #[tool(
         description = "List all permanent Path of Exile 2 campaign bonuses (Passive Skill Points, Spirit, Maximum Life, permanent Resistances, Venom Draught) by Act and cross-reference which zones were visited in local Client.txt.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
@@ -779,11 +898,25 @@ impl ServerHandler for Poe2Server {
             Some("Historical build snapshots and farming sessions from local SQLite DB.".into());
         hist_res.mime_type = Some("application/json".into());
 
+        let mut tree_app_res = Resource::new(
+            dashboard::PASSIVE_TREE_APP_URI,
+            "PoE 2 Interactive Passive Tree App",
+        );
+        tree_app_res.description = Some(
+            "Interactive MCP App UI for visualizing PoE 2 passive tree allocations and recommended next routes."
+                .into(),
+        );
+        tree_app_res.mime_type = Some("text/html;profile=mcp-app".into());
+        let mut ui_meta = serde_json::Map::new();
+        ui_meta.insert("ui".into(), serde_json::json!({ "prefersBorder": false }));
+        tree_app_res.meta = Some(MetaObject(ui_meta));
+
         Ok(ListResourcesResult::with_all_items(vec![
             build_res,
             session_res,
             econ_res,
             hist_res,
+            tree_app_res,
         ]))
     }
 
@@ -794,6 +927,18 @@ impl ServerHandler for Poe2Server {
     ) -> Result<ReadResourceResponse, ErrorData> {
         let uri = request.uri;
         tracing::debug!(uri = %uri, "reading MCP resource");
+
+        if uri == dashboard::PASSIVE_TREE_APP_URI {
+            return Ok(
+                ReadResourceResult::new(vec![ResourceContents::TextResourceContents {
+                    uri,
+                    mime_type: Some("text/html;profile=mcp-app".into()),
+                    text: dashboard::PASSIVE_TREE_APP_HTML.to_string(),
+                    meta: None,
+                }])
+                .into(),
+            );
+        }
 
         let json_result = match uri.as_str() {
             "poe2://build/latest" => tokio::task::spawn_blocking(|| {
@@ -946,7 +1091,7 @@ impl ServerHandler for Poe2Server {
                 let focus = arg("focus").unwrap_or_else(|| "damage and survivability".into());
                 let points = arg("points").unwrap_or_else(|| "6".into());
                 let text = format!(
-                    "Call `resolve_passive_tree` with `search` matching '{}' and `max_hops` = {}. Review my currently allocated Notables/Keystones, nearest Jewel Sockets, and matching Notables, then recommend the best path for my next {} passive points.",
+                    "Call `export_passive_tree_map` (and `resolve_passive_tree`) with `search` matching '{}' and `max_hops` = {}. Show the interactive passive tree map, review my currently allocated Notables/Keystones and nearest Jewel Sockets, then recommend the best path for my next {} passive points.",
                     focus, points, points
                 );
                 Ok(
@@ -982,10 +1127,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn server_registers_all_twenty_three_tools() {
+    fn server_registers_all_twenty_four_tools_and_mcp_app_meta() {
         let server = Poe2Server::new();
         let tools = server.tool_router.list_all();
-        assert_eq!(tools.len(), 23);
+        assert_eq!(tools.len(), 24);
         let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
         for expected in [
             "audit_build",
@@ -1009,6 +1154,7 @@ mod tests {
             "record_snapshot",
             "get_progress_history",
             "export_dashboard",
+            "export_passive_tree_map",
             "validate_craft_plan",
             "campaign_bonuses",
         ] {
@@ -1019,5 +1165,15 @@ mod tests {
                 names
             );
         }
+
+        let map_tool = server
+            .tool_router
+            .get("export_passive_tree_map")
+            .expect("export_passive_tree_map registered");
+        let meta = map_tool.meta.as_ref().expect("MCP App _meta set");
+        assert_eq!(
+            meta.0["ui"]["resourceUri"],
+            serde_json::json!(dashboard::PASSIVE_TREE_APP_URI)
+        );
     }
 }

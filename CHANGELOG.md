@@ -2,6 +2,22 @@
 
 All notable changes to `poe2-mcp` are documented in this file.
 
+## [1.2.0] - 2026-12-20
+
+### Added
+- **Interactive Passive Tree Map + MCP App (`export_passive_tree_map` & `ui://poe2/passive-tree.html`)**: renders your live PoE 2 passive tree on an interactive HTML5 Canvas with pan/zoom, allocated golden path, class/ascendancy-resolved nodes, numbered color-coded upgrade routes, clickable sidebar fly-to, live search, hover tooltips with Distilled Emotions anoint recipes, and "Ask AI" integration via `@modelcontextprotocol/ext-apps` (renders inline/side-pane in Antigravity and also exports a standalone offline HTML file).
+- **`max_req_level` filter in `search_trade` (`src/trade.rs`)**: filter Trade2 listings by maximum required character level (`req_filters.filters.lvl.max`) for campaign leveling upgrades.
+
+### Fixed
+- **Class & Ascendancy Switchable Passive Nodes (`src/tree.rs`)**: `resolve_passive_tree`, `export_passive_tree_map`, and `diff_builds` now resolve `isSwitchable` starting-area nodes via `options[ascendancy]` / `options[class_name]` (e.g. Shadow's `Paralysed in Fear` / `Shadewalk`, `Abyssal Lich` variants), skip decorative `isOnlyImage` nodes, and include Distilled Emotions `anoint_recipe` on `anoint_candidates`.
+- **Redirected Windows `Documents` Folder (`src/pob.rs`)**: auto-detects redirected `Personal` shell folders (e.g. `E:\Documents`) from Windows Registry (`User Shell Folders`) so local PoB2 builds are found without manually setting `POB2_BUILDS_DIR`.
+- **Russian Item & `Ctrl+Alt+C` Parsing (`src/item.rs`)**: added support for `{ Уникальное свойство ... }`, `{ Unique Modifier ... }`, `{ Свойство руны ... }`, `{ Свойство зачарования ... }` headers and Russian PoE 2 wording for movement speed, attack/cast speed, crit chance, and crit damage bonus (`повышение скорости передвижения`, `повышение скорости атаки`, `повышение шанса крит`, `бонусу критического урона`).
+
+## [1.1.1] - 2026-12-20
+
+### Fixed
+- **Live PoE 2 `Client.txt` Parsing (`src/log.rs`)**: added support for `[SCENE] Set Source [<zone>]` zone transitions and Russian level-up lines (`достигает N уровня`) so `read_client_log`, `session_stats`, and `farming_stats` accurately track live PoE 2 runs.
+
 ## [1.1.0] - 2026-12-20
 
 ### Added

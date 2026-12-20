@@ -130,10 +130,67 @@ pub fn decode_pob_code(code: &str) -> Result<String, String> {
     Ok(xml)
 }
 
+#[cfg(windows)]
+fn windows_documents_dir() -> Option<PathBuf> {
+    use std::os::windows::process::CommandExt;
+    use std::sync::OnceLock;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    static DOCS_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    DOCS_DIR
+        .get_or_init(|| {
+            let out = std::process::Command::new("reg")
+                .args([
+                    "query",
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
+                    "/v",
+                    "Personal",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            parse_windows_reg_personal(&stdout, std::env::var("USERPROFILE").ok().as_deref())
+        })
+        .clone()
+}
+
+#[cfg(any(windows, test))]
+fn parse_windows_reg_personal(stdout: &str, userprofile: Option<&str>) -> Option<PathBuf> {
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with("Personal") {
+            continue;
+        }
+        for reg_type in ["REG_EXPAND_SZ", "REG_SZ"] {
+            if let Some(idx) = trimmed.find(reg_type) {
+                let raw = trimmed[idx + reg_type.len()..].trim();
+                if raw.is_empty() {
+                    continue;
+                }
+                let expanded = if let Some(up) = userprofile {
+                    raw.replace("%USERPROFILE%", up)
+                        .replace("%userprofile%", up)
+                } else {
+                    raw.to_string()
+                };
+                return Some(PathBuf::from(expanded));
+            }
+        }
+    }
+    None
+}
+
 pub(crate) fn find_latest_pob_xml(builds_dir_env: Option<&str>) -> Result<PathBuf, String> {
     let mut candidates = Vec::new();
     if let Some(dir) = builds_dir_env {
         candidates.push(PathBuf::from(dir));
+    }
+    #[cfg(windows)]
+    if let Some(docs) = windows_documents_dir() {
+        candidates.push(docs.join("Path of Building (PoE2)").join("Builds"));
     }
     if let Ok(profile) = std::env::var("USERPROFILE") {
         let p = PathBuf::from(&profile);
@@ -593,6 +650,21 @@ Attacks per Second: 1.50
                 .lines
                 .iter()
                 .any(|l| l == "Storm Pillar")
+        );
+    }
+
+    #[test]
+    fn parses_redirected_windows_documents_registry_output() {
+        let redirected = "\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders\r\n    Personal    REG_EXPAND_SZ    E:\\Documents\r\n";
+        assert_eq!(
+            parse_windows_reg_personal(redirected, Some(r"C:\Users\nikit")),
+            Some(PathBuf::from(r"E:\Documents"))
+        );
+
+        let expanded = "    Personal    REG_EXPAND_SZ    %USERPROFILE%\\Documents\n";
+        assert_eq!(
+            parse_windows_reg_personal(expanded, Some(r"C:\Users\nikit")),
+            Some(PathBuf::from(r"C:\Users\nikit\Documents"))
         );
     }
 }

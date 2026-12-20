@@ -68,7 +68,7 @@ fn stdio_mcp_roundtrip_initialize_list_and_call() {
     let tools_resp = read_json(&mut stdout);
     assert_eq!(tools_resp["id"], 2);
     let tools = tools_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 23);
+    assert_eq!(tools.len(), 24);
 
     // 4. resources/list
     send_json(
@@ -82,7 +82,28 @@ fn stdio_mcp_roundtrip_initialize_list_and_call() {
     );
     let res_resp = read_json(&mut stdout);
     assert_eq!(res_resp["id"], 3);
-    assert_eq!(res_resp["result"]["resources"].as_array().unwrap().len(), 4);
+    assert_eq!(res_resp["result"]["resources"].as_array().unwrap().len(), 5);
+
+    // 4b. resources/read MCP App UI resource
+    send_json(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 30,
+            "method": "resources/read",
+            "params": { "uri": "ui://poe2/passive-tree.html" }
+        }),
+    );
+    let ui_resp = read_json(&mut stdout);
+    assert_eq!(ui_resp["id"], 30);
+    let ui_content = &ui_resp["result"]["contents"][0];
+    assert_eq!(ui_content["mimeType"], "text/html;profile=mcp-app");
+    assert!(
+        ui_content["text"]
+            .as_str()
+            .unwrap()
+            .contains("<canvas id=\"tree-canvas\">")
+    );
 
     // 5. prompts/list
     send_json(

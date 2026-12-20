@@ -492,18 +492,23 @@ fn summarize_mods(mods: &[String]) -> ItemModSummary {
         } else if low.contains("increased attack speed")
             || low.contains("increased cast speed")
             || low.contains("к скорости атаки")
+            || low.contains("повышение скорости атаки")
             || low.contains("к скорости сотворения чар")
+            || low.contains("повышение скорости сотворения чар")
         {
             s.attack_cast_speed += val;
         } else if (low.contains("increased critical hit chance")
             || low.contains("increased critical strike chance")
-            || low.contains("к шансу крит"))
+            || low.contains("к шансу крит")
+            || low.contains("повышение шанса крит"))
             && !low.contains("monster")
         {
             s.crit_chance_inc += val;
         } else if low.contains("to critical damage bonus")
             || low.contains("to critical strike multiplier")
             || low.contains("к множителю крит")
+            || low.contains("бонусу критического урона")
+            || low.contains("бонуса критического урона")
         {
             s.crit_bonus += val;
         } else if low.contains("to all elemental resistances")
@@ -541,6 +546,7 @@ fn summarize_mods(mods: &[String]) -> ItemModSummary {
             s.chaos_res += val;
         } else if low.contains("increased movement speed")
             || low.contains("к скорости передвижения")
+            || low.contains("повышение скорости передвижения")
         {
             s.movement_speed += val;
         } else if low.contains("to all attributes") || low.contains("ко всем характеристикам")
@@ -593,10 +599,15 @@ fn is_advanced_mod_header(line: &str) -> bool {
     t.starts_with("{ Prefix Modifier")
         || t.starts_with("{ Suffix Modifier")
         || t.starts_with("{ Implicit Modifier")
+        || t.starts_with("{ Unique Modifier")
         || t.starts_with("{ Rune Modifier")
+        || t.starts_with("{ Enchant Modifier")
         || t.starts_with("{ Префикс")
         || t.starts_with("{ Суффикс")
         || t.starts_with("{ Собственное свойство")
+        || t.starts_with("{ Уникальное свойство")
+        || t.starts_with("{ Свойство руны")
+        || t.starts_with("{ Свойство зачарования")
 }
 
 fn parse_advanced_mods(mods: &[String], rarity: Option<&str>) -> Option<AdvancedModInfo> {
@@ -622,8 +633,12 @@ fn parse_advanced_mods(mods: &[String], rarity: Option<&str>) -> Option<Advanced
             } else if line.contains("Suffix") || line.contains("Суффикс") {
                 suffixes += 1;
                 "suffix"
-            } else if line.contains("Rune") {
+            } else if line.contains("Unique") || line.contains("Уникальное") {
+                "unique"
+            } else if line.contains("Rune") || line.contains("руны") {
                 "rune"
+            } else if line.contains("Enchant") || line.contains("зачарования") {
+                "enchant"
             } else {
                 "implicit"
             };
@@ -930,5 +945,53 @@ Item Level: 81
         assert_eq!(adv.avg_roll_perfection_pct, Some(66.7));
         // Header lines must not pollute clean mods
         assert_eq!(item.mods.len(), 3);
+    }
+
+    #[test]
+    fn parse_ru_unique_ctrl_alt_c_header() {
+        let raw = "\
+Класс предмета: Нательная броня
+Редкость: Уникальный
+Призрачный покров
+Шёлковое облачение
+--------
+Уровень предмета: 40
+--------
+{ Уникальное свойство — Здоровье }
++55(40-60) к максимуму здоровья
+{ Уникальное свойство — Сопротивление }
++20(15-25)% к сопротивлению всем стихиям
+";
+        let item = parse_poe2_item(raw);
+        let adv = item.advanced_mods.expect("ru unique advanced mods parsed");
+        assert_eq!(adv.modifiers.len(), 2);
+        assert_eq!(adv.modifiers[0].kind, "unique");
+        assert_eq!(adv.modifiers[0].roll_perfection_pct, Some(75.0));
+        assert_eq!(adv.modifiers[1].roll_perfection_pct, Some(50.0));
+        assert_eq!(adv.avg_roll_perfection_pct, Some(62.5));
+        assert_eq!(item.mods.len(), 2);
+    }
+
+    #[test]
+    fn summarize_mods_parses_ru_speed_crit_and_movespeed() {
+        let raw = "\
+Класс предмета: Сапоги
+Редкость: Редкий
+Быстрый шаг
+Кожаные сапоги
+--------
+Уровень предмета: 50
+--------
+25% повышение скорости передвижения
+12% повышение скорости атаки
+16% повышение шанса критического удара атаками
++22% к бонусу критического урона
+";
+        let item = parse_poe2_item(raw);
+        let m = item.mod_summary.expect("ru mod summary parsed");
+        assert_eq!(m.movement_speed, 25);
+        assert_eq!(m.attack_cast_speed, 12);
+        assert_eq!(m.crit_chance_inc, 16);
+        assert_eq!(m.crit_bonus, 22);
     }
 }

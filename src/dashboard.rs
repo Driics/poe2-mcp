@@ -1,8 +1,87 @@
 use crate::audit::{BuildAuditReport, audit_build_summary};
 use crate::history::{ProgressHistoryReport, default_db_path, get_progress_history};
 use crate::pob::{PobBuildSummary, decode_pob2};
+use crate::tree::{PassiveTreeMapData, build_passive_tree_map};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
+
+pub const PASSIVE_TREE_APP_URI: &str = "ui://poe2/passive-tree.html";
+pub const PASSIVE_TREE_APP_HTML: &str = include_str!("../assets/passive_tree_app.html");
+
+#[derive(Debug, Serialize)]
+pub struct PassiveTreeMapExport {
+    pub output_path: String,
+    pub bytes_written: usize,
+    pub map_data: PassiveTreeMapData,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn export_passive_tree_map(
+    pob_input: Option<&str>,
+    search: Option<&str>,
+    max_hops: usize,
+    max_routes: usize,
+    output_path: Option<&str>,
+    tree_path: Option<&str>,
+    builds_dir_env: Option<&str>,
+) -> Result<PassiveTreeMapExport, String> {
+    let build = decode_pob2(pob_input, builds_dir_env)?;
+    let build_title = format!(
+        "Lv {} {} ({})",
+        build.level, build.class_name, build.ascendancy
+    );
+    let node_ids: Vec<u32> = build
+        .passive_nodes
+        .iter()
+        .filter_map(|s| s.parse::<u32>().ok())
+        .collect();
+
+    let map_data = build_passive_tree_map(
+        &node_ids,
+        &build_title,
+        &build.class_name,
+        &build.ascendancy,
+        &build.level,
+        search,
+        max_hops,
+        max_routes,
+        tree_path,
+    )?;
+
+    let json = serde_json::to_string(&map_data)
+        .map_err(|e| format!("Failed serializing tree map data: {}", e))?
+        .replace("</script>", "<\\/script>");
+    let injection = format!("<script>window.__POE2_INITIAL_DATA__ = {};</script>", json);
+    let html = PASSIVE_TREE_APP_HTML.replace("<!--__POE2_DATA_SLOT__-->", &injection);
+
+    let out_path = output_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(default_passive_tree_path);
+
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed creating dir '{}': {}", parent.display(), e))?;
+    }
+    std::fs::write(&out_path, &html)
+        .map_err(|e| format!("Failed writing tree map '{}': {}", out_path.display(), e))?;
+
+    Ok(PassiveTreeMapExport {
+        output_path: out_path.display().to_string(),
+        bytes_written: html.len(),
+        map_data,
+    })
+}
+
+fn default_passive_tree_path() -> PathBuf {
+    let db = default_db_path();
+    db.parent()
+        .map(|p| p.join("passive-tree.html"))
+        .unwrap_or_else(|| Path::new("poe2-passive-tree.html").to_path_buf())
+}
 
 #[derive(Debug, Serialize)]
 pub struct DashboardExportReport {

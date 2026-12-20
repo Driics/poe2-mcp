@@ -49,6 +49,7 @@ pub struct TradeSearchQuery {
     pub min_chaos_res: Option<i32>,
     pub min_movement_speed: Option<i32>,
     pub custom_mods: Vec<CustomModFilter>,
+    pub max_req_level: Option<u32>,
     pub max_price_exalted: Option<f64>,
     pub max_price_divine: Option<f64>,
     pub online_only: bool,
@@ -344,6 +345,13 @@ pub(crate) fn build_trade_payload_with_stats(
     }
     if !equip.is_empty() {
         filters.insert("equipment_filters".into(), json!({ "filters": equip }));
+    }
+
+    if let Some(max_lvl) = q.max_req_level {
+        filters.insert(
+            "req_filters".into(),
+            json!({ "filters": { "lvl": { "max": max_lvl } } }),
+        );
     }
 
     if let Some(max_div) = q.max_price_divine {
@@ -811,5 +819,23 @@ Item Level: 80
 
         let partial = resolve_stat_id("Effect of Socketed Items", &catalog);
         assert_eq!(partial.as_deref(), Some("explicit.stat_888"));
+    }
+
+    #[test]
+    fn build_trade_payload_includes_max_req_level() {
+        let q = TradeSearchQuery {
+            league: "Standard".into(),
+            category: Some("Bow".into()),
+            max_req_level: Some(38),
+            max_price_exalted: Some(5.0),
+            online_only: true,
+            limit: 5,
+            ..Default::default()
+        };
+        let payload = build_trade_payload(&q);
+        assert_eq!(
+            payload["query"]["filters"]["req_filters"]["filters"]["lvl"]["max"],
+            json!(38)
+        );
     }
 }
