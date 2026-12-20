@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/banner.jpg" alt="poe2-mcp — Rust MCP Server for Path of Exile 2" width="100%" />
+</p>
+
 # poe2-mcp
 
 [![CI](https://github.com/Driics/poe2-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/Driics/poe2-mcp/actions/workflows/ci.yml)
