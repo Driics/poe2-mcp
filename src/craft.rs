@@ -11,10 +11,18 @@ pub struct CraftAdviceReport {
     pub goal: String,
     pub verdict: &'static str, // "craft_worthy" | "quick_upgrade_only" | "do_not_invest" | "already_finished"
     pub item_summary: CraftItemSummary,
+    pub economics: CraftEconomics,
     pub steps: Vec<CraftStep>,
     pub recommended_runes: Vec<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub currency_prices: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CraftEconomics {
+    pub ilvl_tier_status: String,
+    pub estimated_exalted_cost: u32,
+    pub craft_vs_buy_hint: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -328,6 +336,13 @@ pub(crate) fn build_craft_advice(
     };
 
     let recommended_runes = recommend_runes(parsed, goal);
+    let economics = compute_craft_economics(
+        parsed,
+        ilvl,
+        estimated_open_affixes,
+        is_corrupted,
+        is_unique,
+    );
 
     CraftAdviceReport {
         league: league.to_string(),
@@ -350,9 +365,85 @@ pub(crate) fn build_craft_advice(
                 .and_then(|a| a.avg_roll_perfection_pct),
             is_corrupted,
         },
+        economics,
         steps,
         recommended_runes,
         currency_prices: BTreeMap::new(),
+    }
+}
+
+fn compute_craft_economics(
+    parsed: &ParsedItem,
+    ilvl: Option<u32>,
+    open_affixes: usize,
+    is_corrupted: bool,
+    is_unique: bool,
+) -> CraftEconomics {
+    let cls = parsed.item_class.as_deref().unwrap_or("").to_lowercase();
+    let (target_ilvl, breakpoint_desc) = if cls.contains("boot") || cls.contains("сапог") {
+        (82, "ilvl 82+ unlocks 35% Movement Speed (ilvl 65+ for 30%)")
+    } else if parsed.weapon_dps.is_some() {
+        (
+            82,
+            "ilvl 82+ unlocks top T1 Weapon Phys/Ele & +Skill Level tiers",
+        )
+    } else if cls.contains("amulet") || cls.contains("амулет") {
+        (
+            79,
+            "ilvl 79+ unlocks +3 to Level of Skills and top T1 Life/Res",
+        )
+    } else {
+        (
+            81,
+            "ilvl 81+ unlocks top T1 Life, ES, and 41-45% Resistance tiers",
+        )
+    };
+
+    let ilvl_tier_status = match ilvl {
+        Some(l) if l >= target_ilvl => format!(
+            "T1-capable (ilvl {} >= {} — {})",
+            l, target_ilvl, breakpoint_desc
+        ),
+        Some(l) if l >= 65 => format!(
+            "Mid-endgame base (ilvl {} < {} — {})",
+            l, target_ilvl, breakpoint_desc
+        ),
+        Some(l) => format!("Campaign/low base (ilvl {} — avoid heavy investment)", l),
+        None => format!("Unknown ilvl ({})", breakpoint_desc),
+    };
+
+    let (estimated_exalted_cost, craft_vs_buy_hint) = if is_corrupted {
+        (
+            0,
+            "Corrupted item — no currency cost; replace via Trade2 if needed.".into(),
+        )
+    } else if is_unique {
+        (
+            2,
+            "Only spend Whetstones/Scraps/Artificer's Orbs (~1-2 Exalted equivalent).".into(),
+        )
+    } else if ilvl.is_some_and(|l| l < 55) {
+        (1, "Low ilvl base — do not spend Exalted Orbs; buy a ready-made upgrade for 1-5 Exalted on Trade2.".into())
+    } else if open_affixes > 0 {
+        let est = (open_affixes as u32).max(1) + 1;
+        (
+            est,
+            format!(
+                "Finishing {} open affix(es) via Exalted slams costs ~{} Exalted. If the base lacks 2+ strong existing mods, compare against `search_trade` before slamming.",
+                open_affixes, est
+            ),
+        )
+    } else {
+        (
+            40,
+            "All 6 affixes full — Omen of Whittling + Chaos swaps are expensive (~30-60+ Exalted per try); usually cheaper to buy a better item via `search_trade` unless this is a T1 endgame base.".into(),
+        )
+    };
+
+    CraftEconomics {
+        ilvl_tier_status,
+        estimated_exalted_cost,
+        craft_vs_buy_hint,
     }
 }
 

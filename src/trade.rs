@@ -9,6 +9,26 @@ use std::time::{Duration, Instant};
 
 const MAX_TRADE_BODY_BYTES: u64 = 4 * 1024 * 1024;
 const MIN_REQUEST_GAP_MS: u64 = 1200;
+const STATS_CACHE_TTL_SECS: u64 = 3600;
+
+#[derive(Debug, Clone)]
+pub struct CustomModFilter {
+    pub text: String,
+    pub min: Option<f64>,
+    pub max: Option<f64>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct TradeStatEntry {
+    pub id: String,
+    pub text_lower: String,
+    pub priority: u8,
+}
+
+struct CachedStatsCatalog {
+    entries: Vec<TradeStatEntry>,
+    expires_at: Instant,
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct TradeSearchQuery {
@@ -28,6 +48,7 @@ pub struct TradeSearchQuery {
     pub min_total_ele_res: Option<i32>,
     pub min_chaos_res: Option<i32>,
     pub min_movement_speed: Option<i32>,
+    pub custom_mods: Vec<CustomModFilter>,
     pub max_price_exalted: Option<f64>,
     pub max_price_divine: Option<f64>,
     pub online_only: bool,
@@ -89,7 +110,12 @@ fn apply_retry_after(secs: u64) {
 }
 
 pub fn search_trade(query: &TradeSearchQuery) -> Result<TradeSearchReport, String> {
-    let payload = build_trade_payload(query);
+    let catalog = if !query.custom_mods.is_empty() {
+        get_trade_stats_catalog().ok()
+    } else {
+        None
+    };
+    let payload = build_trade_payload_with_stats(query, catalog.as_deref());
     let league_enc = url_encode_segment(&query.league);
     let search_url = format!(
         "https://www.pathofexile.com/api/trade2/search/poe2/{}",
@@ -241,10 +267,36 @@ pub(crate) fn build_rare_query_from_item(
         }
     }
 
+    // Automatically attach high-value "+X to Level of all ... Skills" mods as custom_mods
+    for mod_line in &parsed.mods {
+        let low = mod_line.to_lowercase();
+        if low.contains("to level of all") && low.contains("skill") {
+            let val = mod_line
+                .chars()
+                .skip_while(|c| !c.is_ascii_digit())
+                .take_while(|c| c.is_ascii_digit())
+                .collect::<String>()
+                .parse::<f64>()
+                .ok();
+            q.custom_mods.push(CustomModFilter {
+                text: mod_line.clone(),
+                min: val,
+                max: None,
+            });
+        }
+    }
+
     q
 }
 
 pub(crate) fn build_trade_payload(q: &TradeSearchQuery) -> Value {
+    build_trade_payload_with_stats(q, None)
+}
+
+pub(crate) fn build_trade_payload_with_stats(
+    q: &TradeSearchQuery,
+    catalog: Option<&[TradeStatEntry]>,
+) -> Value {
     let mut query_obj = serde_json::Map::new();
     query_obj.insert(
         "status".into(),
@@ -348,6 +400,27 @@ pub(crate) fn build_trade_payload(q: &TradeSearchQuery) -> Value {
         }));
     }
 
+    for cm in &q.custom_mods {
+        let resolved_id = if cm.text.contains('.') && cm.text.contains("stat_") {
+            Some(cm.text.trim().to_string())
+        } else {
+            catalog.and_then(|cat| resolve_stat_id(&cm.text, cat))
+        };
+        if let Some(stat_id) = resolved_id {
+            let mut val_obj = serde_json::Map::new();
+            if let Some(mn) = cm.min {
+                val_obj.insert("min".into(), json!(mn));
+            }
+            if let Some(mx) = cm.max {
+                val_obj.insert("max".into(), json!(mx));
+            }
+            stat_filters.push(json!({
+                "id": stat_id,
+                "value": Value::Object(val_obj)
+            }));
+        }
+    }
+
     if !stat_filters.is_empty() {
         query_obj.insert(
             "stats".into(),
@@ -388,6 +461,112 @@ pub(crate) fn normalize_trade_category(raw: &str) -> Option<String> {
         _ => return None,
     };
     Some(mapped.to_string())
+}
+
+fn stats_catalog_cache() -> &'static Mutex<Option<CachedStatsCatalog>> {
+    static CACHE: OnceLock<Mutex<Option<CachedStatsCatalog>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn get_trade_stats_catalog() -> Result<Vec<TradeStatEntry>, String> {
+    if let Ok(guard) = stats_catalog_cache().lock()
+        && let Some(ref cached) = *guard
+        && Instant::now() < cached.expires_at
+    {
+        return Ok(cached.entries.clone());
+    }
+
+    let url = "https://www.pathofexile.com/api/trade2/data/stats";
+    let data = trade_get_json(url)?;
+    let entries = parse_trade_stats_catalog(&data);
+
+    if let Ok(mut guard) = stats_catalog_cache().lock() {
+        *guard = Some(CachedStatsCatalog {
+            entries: entries.clone(),
+            expires_at: Instant::now() + Duration::from_secs(STATS_CACHE_TTL_SECS),
+        });
+    }
+    Ok(entries)
+}
+
+pub(crate) fn parse_trade_stats_catalog(data: &Value) -> Vec<TradeStatEntry> {
+    let mut out = Vec::new();
+    let Some(groups) = data.get("result").and_then(Value::as_array) else {
+        return out;
+    };
+    for group in groups {
+        let group_id = group
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_lowercase();
+        let priority = match group_id.as_str() {
+            "explicit" => 0,
+            "pseudo" => 1,
+            "implicit" => 2,
+            "rune" | "enchant" => 3,
+            _ => 5,
+        };
+        if let Some(entries) = group.get("entries").and_then(Value::as_array) {
+            for e in entries {
+                if let (Some(id), Some(text)) = (
+                    e.get("id").and_then(Value::as_str),
+                    e.get("text").and_then(Value::as_str),
+                ) {
+                    out.push(TradeStatEntry {
+                        id: id.to_string(),
+                        text_lower: text.to_lowercase(),
+                        priority,
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn normalize_mod_for_stat_lookup(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_num = false;
+    for ch in text.trim().chars() {
+        if ch.is_ascii_digit() || ch == '.' {
+            if !in_num {
+                out.push('#');
+                in_num = true;
+            }
+        } else {
+            in_num = false;
+            out.push(ch.to_ascii_lowercase());
+        }
+    }
+    out
+}
+
+pub(crate) fn resolve_stat_id(query: &str, catalog: &[TradeStatEntry]) -> Option<String> {
+    let norm = normalize_mod_for_stat_lookup(query);
+    let q_low = query.trim().to_lowercase();
+
+    // 1. Exact normalized match (highest priority group wins)
+    let mut exact: Vec<&TradeStatEntry> = catalog
+        .iter()
+        .filter(|e| e.text_lower == norm || e.text_lower == q_low)
+        .collect();
+    if !exact.is_empty() {
+        exact.sort_by_key(|e| e.priority);
+        return Some(exact[0].id.clone());
+    }
+
+    // 2. Substring match on normalized or raw query
+    let mut partial: Vec<&TradeStatEntry> = catalog
+        .iter()
+        .filter(|e| e.text_lower.contains(&norm) || e.text_lower.contains(&q_low))
+        .collect();
+    if !partial.is_empty() {
+        partial.sort_by_key(|e| (e.priority, e.text_lower.len()));
+        return Some(partial[0].id.clone());
+    }
+
+    None
 }
 
 fn trade_post_json(url: &str, payload: &Value) -> Result<Value, String> {
@@ -604,5 +783,33 @@ Item Level: 80
         assert_eq!(q.min_life, Some(85));
         assert_eq!(q.min_total_ele_res, Some(68));
         assert_eq!(q.min_movement_speed, Some(25));
+    }
+
+    #[test]
+    fn resolve_stat_id_matches_arbitrary_poe2_mod_from_catalog() {
+        let catalog_json = json!({
+            "result": [
+                {
+                    "id": "monster",
+                    "entries": [
+                        { "id": "monster.stat_1", "text": "+# to Level of all Minion Skills" }
+                    ]
+                },
+                {
+                    "id": "explicit",
+                    "entries": [
+                        { "id": "explicit.stat_999", "text": "+# to Level of all Minion Skills" },
+                        { "id": "explicit.stat_888", "text": "#% increased Effect of Socketed Items" }
+                    ]
+                }
+            ]
+        });
+        let catalog = parse_trade_stats_catalog(&catalog_json);
+        let id = resolve_stat_id("+3 to Level of all Minion Skills", &catalog);
+        // Must prefer explicit over monster
+        assert_eq!(id.as_deref(), Some("explicit.stat_999"));
+
+        let partial = resolve_stat_id("Effect of Socketed Items", &catalog);
+        assert_eq!(partial.as_deref(), Some("explicit.stat_888"));
     }
 }

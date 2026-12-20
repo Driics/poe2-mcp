@@ -1,4 +1,4 @@
-use crate::api::{http_get_json_cached, url_encode_segment};
+use crate::api::{fetch_poe2_economy, http_get_json_cached, url_encode_segment};
 use crate::pob::decode_pob2;
 use serde::Serialize;
 use serde_json::Value;
@@ -12,9 +12,17 @@ pub struct MetaComparisonReport {
     pub main_skill: Option<String>,
     pub poe_ninja_url: String,
     pub available_leagues: Vec<MetaLeagueSummary>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub league_currency_benchmarks: Vec<BenchmarkPrice>,
     pub build_context: Option<BuildMetaContext>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct BenchmarkPrice {
+    pub name: String,
+    pub value: f64,
 }
 
 #[derive(Debug, Serialize)]
@@ -109,15 +117,63 @@ pub fn compare_meta_builds(
         resolved_skill.as_deref(),
     );
 
+    let league_currency_benchmarks = fetch_poe2_economy(league, "Currency", None)
+        .map(|d| extract_top_benchmarks(&d, 8))
+        .unwrap_or_default();
+
     Ok(MetaComparisonReport {
         league: league.to_string(),
         ascendancy: resolved_asc,
         main_skill: resolved_skill,
         poe_ninja_url,
         available_leagues,
+        league_currency_benchmarks,
         build_context: build_ctx,
         note,
     })
+}
+
+fn extract_top_benchmarks(data: &Value, limit: usize) -> Vec<BenchmarkPrice> {
+    let items: std::collections::HashMap<String, String> = data
+        .get("items")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|it| {
+                    let id = it.get("id").and_then(Value::as_str)?;
+                    let name = it.get("name").and_then(Value::as_str)?;
+                    Some((id.to_string(), name.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut out: Vec<BenchmarkPrice> = data
+        .get("lines")
+        .and_then(Value::as_array)
+        .map(|lines| {
+            lines
+                .iter()
+                .filter_map(|l| {
+                    let id = l.get("id").and_then(Value::as_str).unwrap_or("");
+                    let name = items.get(id).cloned().or_else(|| {
+                        l.get("currencyTypeName")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    })?;
+                    let val = l
+                        .get("primaryValue")
+                        .or_else(|| l.get("chaosEquivalent"))
+                        .and_then(Value::as_f64)?;
+                    Some(BenchmarkPrice { name, value: val })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    out.sort_by(|a, b| b.value.total_cmp(&a.value));
+    out.truncate(limit);
+    out
 }
 
 fn fetch_build_index_state() -> Result<Vec<MetaLeagueSummary>, String> {

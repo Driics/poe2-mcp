@@ -36,28 +36,48 @@ fn response_cache() -> &'static Mutex<HashMap<String, CacheEntry>> {
 }
 
 pub fn http_get_text(url: &str, bearer: Option<&str>) -> Result<String, String> {
-    let mut req = http_agent().get(url);
-    if let Some(tok) = bearer {
-        req = req.header("Authorization", &format!("Bearer {}", tok));
-    }
-    let mut resp = req
-        .call()
-        .map_err(|e| format!("HTTP GET '{}' failed: {}", url, e))?;
+    let delays_ms = [0u64, 300, 800];
+    let mut last_err = String::new();
 
-    let mut body = String::new();
-    resp.body_mut()
-        .as_reader()
-        .take(MAX_HTTP_BODY_BYTES + 1)
-        .read_to_string(&mut body)
-        .map_err(|e| format!("Failed reading response body from '{}': {}", url, e))?;
+    for (attempt, &delay) in delays_ms.iter().enumerate() {
+        if delay > 0 {
+            std::thread::sleep(Duration::from_millis(delay));
+        }
 
-    if body.len() as u64 > MAX_HTTP_BODY_BYTES {
-        return Err(format!(
-            "Response body from '{}' exceeded {} bytes limit",
-            url, MAX_HTTP_BODY_BYTES
-        ));
+        let mut req = http_agent().get(url);
+        if let Some(tok) = bearer {
+            req = req.header("Authorization", &format!("Bearer {}", tok));
+        }
+        match req.call() {
+            Ok(mut resp) => {
+                let mut body = String::new();
+                resp.body_mut()
+                    .as_reader()
+                    .take(MAX_HTTP_BODY_BYTES + 1)
+                    .read_to_string(&mut body)
+                    .map_err(|e| format!("Failed reading response body from '{}': {}", url, e))?;
+
+                if body.len() as u64 > MAX_HTTP_BODY_BYTES {
+                    return Err(format!(
+                        "Response body from '{}' exceeded {} bytes limit",
+                        url, MAX_HTTP_BODY_BYTES
+                    ));
+                }
+                return Ok(body);
+            }
+            Err(e) => {
+                let err_str = e.to_string();
+                let is_client_error = err_str.contains("status code 4");
+                last_err = format!("HTTP GET '{}' failed: {}", url, err_str);
+                if is_client_error || attempt + 1 == delays_ms.len() {
+                    break;
+                }
+                tracing::debug!(url = %url, attempt = attempt + 1, "retrying transient HTTP error");
+            }
+        }
     }
-    Ok(body)
+
+    Err(last_err)
 }
 
 pub fn http_get_text_cached(

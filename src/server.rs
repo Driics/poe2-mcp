@@ -114,6 +114,16 @@ pub struct FarmingStatsParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct CustomModFilterParam {
+    /// Mod text (e.g. 'to Level of all Minion Skills', 'Increased Effect of Socketed Items') or explicit Trade2 stat ID.
+    pub text: String,
+    /// Optional minimum value.
+    pub min: Option<f64>,
+    /// Optional maximum value.
+    pub max: Option<f64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct SearchTradeParams {
     /// League name (defaults to POE2_LEAGUE or 'Standard').
     pub league: Option<String>,
@@ -147,6 +157,8 @@ pub struct SearchTradeParams {
     pub min_chaos_res: Option<i32>,
     /// Minimum % increased Movement Speed.
     pub min_movement_speed: Option<i32>,
+    /// Optional arbitrary Trade2 mod filters resolved dynamically via /api/trade2/data/stats (e.g. [{"text": "to Level of all Minion Skills", "min": 2}]).
+    pub custom_mods: Option<Vec<CustomModFilterParam>>,
     /// Maximum price in Exalted Orbs.
     pub max_price_exalted: Option<f64>,
     /// Maximum price in Divine Orbs (takes priority over max_price_exalted).
@@ -526,6 +538,16 @@ impl Poe2Server {
                 min_total_ele_res: params.min_total_ele_res,
                 min_chaos_res: params.min_chaos_res,
                 min_movement_speed: params.min_movement_speed,
+                custom_mods: params
+                    .custom_mods
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|m| trade::CustomModFilter {
+                        text: m.text,
+                        min: m.min,
+                        max: m.max,
+                    })
+                    .collect(),
                 max_price_exalted: params.max_price_exalted,
                 max_price_divine: params.max_price_divine,
                 online_only: params.online_only.unwrap_or(true),

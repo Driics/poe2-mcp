@@ -1,6 +1,6 @@
 [package]
 name = "poe2-mcp"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 description = "Fast local Rust MCP server for Path of Exile 2 (PoB2 decoder, pobb.in, Trade2 API, Client.txt farming stats, item parser, economy & GGG OAuth API)"
 license = "MIT"

@@ -2,6 +2,15 @@
 
 All notable changes to `poe2-mcp` are documented in this file.
 
+## [1.1.0] - 2026-12-20
+
+### Added
+- **Dynamic Trade2 Stat Dictionary (`/api/trade2/data/stats`)**: cached 1-hour catalog enabling arbitrary `custom_mods` in `search_trade` and automatic `+Level of all ... Skills` resolution in `price_check_rare`.
+- **Non-linear Archetype Simulation (`src/sim.rs`)**: detects `Archmage`, `Mind over Matter`, `Eldritch Battery`, and `Chaos Inoculation` — scales Mana directly into Spell DPS (`Archmage`) and EHP (`MoM`), plus secondary Armour/Evasion mitigation in EHP.
+- **Craft Breakpoints & Craft-vs-Buy Economics (`src/craft.rs`)**: `ilvl` tier breakpoint checks (82+ boots/weapons, 81+ armour/res, 79+ amulets) and estimated Exalted cost vs Trade2 guidance.
+- **HTTP Retry with Backoff (`src/api.rs`)**: automatic retry on transient network/5xx errors without retrying 4xx.
+- **League Currency Benchmarks (`src/meta.rs`)**: `compare_meta_builds` now includes live top currency benchmarks from `poe.ninja`.
+
 ## [1.0.0] - 2026-12-20
 
 First stable production release — 23 MCP Tools, 4 MCP Resources, 4 MCP Prompts, cross-platform Windows/Linux/macOS support, 39 automated unit + stdio E2E tests.

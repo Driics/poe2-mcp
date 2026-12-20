@@ -10,11 +10,15 @@ pub struct UpgradeSimulationReport {
     pub build_source: String,
     pub compared_slot: String,
     pub verdict: &'static str, // "clear_upgrade" | "sidegrade" | "downgrade"
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub detected_archetypes: Vec<String>,
     pub candidate_item: String,
     pub equipped_item: String,
     pub dps_projection: Option<StatProjection>,
     pub life_projection: Option<StatProjection>,
     pub es_projection: Option<StatProjection>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mana_projection: Option<StatProjection>,
     pub ehp_projection: Option<StatProjection>,
     pub resistances_projection: ResistProjection,
     pub movement_speed_delta: i32,
@@ -92,11 +96,65 @@ pub(crate) fn simulate_upgrade_on_build(
 
     let mut notes = Vec::new();
 
-    // 1. Projected Total DPS (weapon DPS + base crit + +Levels to Skills + non-weapon speed/crit)
+    // Detect build archetypes (CI, Archmage, MoM, Eldritch Battery)
+    let cur_life = stat_f64(build, "Life").unwrap_or(0.0);
+    let cur_es = stat_f64(build, "EnergyShield").unwrap_or(0.0);
+    let cur_mana = stat_f64(build, "Mana").unwrap_or(0.0);
+    let is_ci = cur_life <= 1.0 && cur_es > 100.0;
+    let is_archmage = build.skills.iter().any(|sg| {
+        sg.enabled
+            && sg
+                .gems
+                .iter()
+                .any(|g| g.enabled && g.name.to_lowercase().contains("archmage"))
+    });
+    let is_mom = cur_mana >= 1500.0 && (is_archmage || cur_mana > cur_life * 1.2);
+    let is_eb = cur_es <= 1.0 && cur_mana >= 2000.0;
+
+    let mut detected_archetypes = Vec::new();
+    if is_ci {
+        detected_archetypes.push("Chaos Inoculation".into());
+    }
+    if is_archmage {
+        detected_archetypes.push("Archmage".into());
+    }
+    if is_mom {
+        detected_archetypes.push("Mind over Matter".into());
+    }
+    if is_eb {
+        detected_archetypes.push("Eldritch Battery".into());
+    }
+
+    // Compute Mana projection early so Archmage DPS & MoM EHP can use it
+    let flat_mana_delta = mod_deltas
+        .as_ref()
+        .map(|d| d.mana_delta as f64)
+        .unwrap_or(0.0);
+    let mana_scale = if cur_mana >= 1500.0 { 1.45 } else { 1.1 };
+    let proj_mana = (cur_mana + flat_mana_delta * mana_scale).max(0.0);
+    let mana_projection = if cur_mana > 0.0 && flat_mana_delta.abs() > 0.0 {
+        Some(make_proj(cur_mana, proj_mana))
+    } else {
+        None
+    };
+
+    // 1. Projected Total DPS (weapon DPS + base crit + +Levels to Skills + Archmage Mana + non-weapon speed/crit)
     let base_dps = stat_f64(build, "CombinedDPS").or_else(|| stat_f64(build, "TotalDPS"));
     let dps_projection = base_dps.filter(|&d| d > 0.0).and_then(|cur_dps| {
         let mut multiplier = 1.0_f64;
         let mut changed = false;
+
+        if is_archmage && cur_mana > 100.0 && flat_mana_delta.abs() > 0.0 {
+            let mana_ratio = (proj_mana / cur_mana).powf(0.85);
+            multiplier *= mana_ratio;
+            changed = true;
+            notes.push(format!(
+                "Archmage Mana scaling {:.0} -> {:.0} (~{:+.1}% Spell DPS).",
+                cur_mana,
+                proj_mana,
+                (mana_ratio - 1.0) * 100.0
+            ));
+        }
 
         if let (Some(new_w), Some(old_w)) = (&candidate.weapon_dps, &eq_parsed.weapon_dps)
             && old_w.total_dps > 0.0
@@ -170,8 +228,6 @@ pub(crate) fn simulate_upgrade_on_build(
     });
 
     // 2. Projected Life & ES (dynamic scaling estimated from build stats & equipped gear)
-    let cur_life = stat_f64(build, "Life").unwrap_or(0.0);
-    let cur_es = stat_f64(build, "EnergyShield").unwrap_or(0.0);
     let (life_scale, es_scale) = estimate_pool_scalers(build, cur_life, cur_es);
 
     let flat_life_delta = mod_deltas
@@ -228,8 +284,8 @@ pub(crate) fn simulate_upgrade_on_build(
 
     let cur_ehp = stat_f64(build, "TotalEHP");
     let ehp_projection = cur_ehp.filter(|&e| e > 0.0).map(|ehp_before| {
-        let cur_pool = (cur_life + cur_es).max(1.0);
-        let new_pool = (proj_life + proj_es).max(1.0);
+        let cur_pool = (cur_life + cur_es + if is_mom { cur_mana } else { 0.0 }).max(1.0);
+        let new_pool = (proj_life + proj_es + if is_mom { proj_mana } else { 0.0 }).max(1.0);
         let pool_ratio = new_pool / cur_pool;
 
         let taken = |r: Option<(f64, f64)>| -> (f64, f64) {
@@ -252,7 +308,30 @@ pub(crate) fn simulate_upgrade_on_build(
             1.0
         };
 
-        make_proj(ehp_before, ehp_before * pool_ratio * mit_ratio)
+        // Secondary Armour/Evasion mitigation adjustment
+        let cur_ar = stat_f64(build, "Armour").unwrap_or(0.0);
+        let cur_ev = stat_f64(build, "Evasion").unwrap_or(0.0);
+        let ar_delta = match (&candidate.defenses, &eq_parsed.defenses) {
+            (Some(n), Some(o)) => n.armour.unwrap_or(0) as f64 - o.armour.unwrap_or(0) as f64,
+            (Some(n), None) => n.armour.unwrap_or(0) as f64,
+            (None, Some(o)) => -(o.armour.unwrap_or(0) as f64),
+            (None, None) => 0.0,
+        };
+        let ev_delta = match (&candidate.defenses, &eq_parsed.defenses) {
+            (Some(n), Some(o)) => n.evasion.unwrap_or(0) as f64 - o.evasion.unwrap_or(0) as f64,
+            (Some(n), None) => n.evasion.unwrap_or(0) as f64,
+            (None, Some(o)) => -(o.evasion.unwrap_or(0) as f64),
+            (None, None) => 0.0,
+        };
+        let mut def_ratio = 1.0_f64;
+        if cur_ar > 500.0 && ar_delta.abs() >= 50.0 {
+            def_ratio *= (1.0 + (ar_delta * 1.3) / (cur_ar + 5000.0)).clamp(0.85, 1.2);
+        }
+        if cur_ev > 500.0 && ev_delta.abs() >= 50.0 {
+            def_ratio *= (1.0 + (ev_delta * 1.4) / (cur_ev + 5000.0)).clamp(0.85, 1.25);
+        }
+
+        make_proj(ehp_before, ehp_before * pool_ratio * mit_ratio * def_ratio)
     });
 
     let movement_speed_delta = mod_deltas
@@ -283,11 +362,13 @@ pub(crate) fn simulate_upgrade_on_build(
         build_source: build.source.clone(),
         compared_slot: equipped.slot.clone(),
         verdict,
+        detected_archetypes,
         candidate_item: candidate.name.join(" — "),
         equipped_item: eq_parsed.name.join(" — "),
         dps_projection,
         life_projection,
         es_projection,
+        mana_projection,
         ehp_projection,
         resistances_projection: ResistProjection {
             fire,
@@ -440,5 +521,60 @@ mod tests {
             .dps_projection
             .expect("dps projection from +2 skills");
         assert!(dps.delta_pct > 24.0);
+    }
+
+    #[test]
+    fn simulate_upgrade_detects_archmage_mom_and_scales_mana_into_dps_and_ehp() {
+        let mut stats = BTreeMap::new();
+        stats.insert("TotalDPS".into(), "200000".into());
+        stats.insert("Life".into(), "1500".into());
+        stats.insert("Mana".into(), "4000".into());
+        stats.insert("TotalEHP".into(), "20000".into());
+        stats.insert("FireResist".into(), "75".into());
+        stats.insert("ColdResist".into(), "75".into());
+        stats.insert("LightningResist".into(), "75".into());
+
+        let build = PobBuildSummary {
+            source: "test".into(),
+            class_name: "Sorceress".into(),
+            ascendancy: "Stormweaver".into(),
+            level: "92".into(),
+            stats,
+            skills: vec![crate::pob::PobSkillGroup {
+                slot: "Body Armour".into(),
+                enabled: true,
+                gems: vec![crate::pob::PobGem {
+                    name: "Archmage".into(),
+                    level: "20".into(),
+                    enabled: true,
+                }],
+            }],
+            equipped_items: vec![PobEquippedItem {
+                slot: "Ring 1".into(),
+                lines: vec![
+                    "Rarity: RARE".into(),
+                    "Old Ring".into(),
+                    "+60 to maximum Mana".into(),
+                ],
+            }],
+            passive_nodes_count: 100,
+            passive_nodes: vec![],
+        };
+
+        let new_ring = parse_poe2_item(
+            "Item Class: Rings\nRarity: Rare\nMana Ring\n--------\n+260 to maximum Mana\n",
+        );
+
+        let report = simulate_upgrade_on_build(&build, &new_ring, Some("Ring 1")).unwrap();
+        assert!(report.detected_archetypes.iter().any(|a| a == "Archmage"));
+        assert!(
+            report
+                .detected_archetypes
+                .iter()
+                .any(|a| a == "Mind over Matter")
+        );
+        assert!(report.dps_projection.unwrap().delta_pct > 5.0);
+        assert!(report.ehp_projection.unwrap().delta_pct > 4.0);
+        assert_eq!(report.verdict, "clear_upgrade");
     }
 }
