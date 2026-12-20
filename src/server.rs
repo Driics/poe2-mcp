@@ -1,0 +1,585 @@
+use crate::{api, audit, clipboard, item, log, pob, tree};
+use rmcp::{
+    ErrorData, RoleServer, ServerHandler,
+    handler::server::{router::tool::ToolRouter, wrapper::Parameters},
+    model::{
+        CallToolResult, ContentBlock, GetPromptRequestParams, GetPromptResponse, GetPromptResult,
+        Implementation, ListPromptsResult, ListResourcesResult, PaginatedRequestParams, Prompt,
+        PromptArgument, PromptMessage, ReadResourceRequestParams, ReadResourceResponse,
+        ReadResourceResult, Resource, ResourceContents, Role, ServerCapabilities, ServerConfig,
+    },
+    service::RequestContext,
+    tool, tool_handler, tool_router,
+};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AuditBuildParams {
+    /// Optional pobb.in URL, raw PoB2 code, or XML path. Omit to audit newest local PoB2 build.
+    pub input: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DiffBuildsParams {
+    /// Earlier build: pobb.in URL, raw PoB2 code, or XML path.
+    pub before: String,
+    /// Newer build: pobb.in URL, raw PoB2 code, or XML path. Omit to use newest local PoB2 build.
+    pub after: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PriceCheckClipboardParams {
+    /// League name (defaults to POE2_LEAGUE or 'Standard').
+    pub league: Option<String>,
+    /// Optional explicit poe.ninja category (e.g. 'Currency', 'Runes', 'Essences', 'Fragments'). Auto-detected if omitted.
+    pub category: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SessionStatsParams {
+    /// Optional explicit path to PoE 2 Client.txt.
+    pub log_path: Option<String>,
+    /// Kilobytes to inspect from the end of Client.txt (default 1024).
+    pub tail_kb: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DecodePob2Params {
+    /// Optional pobb.in URL, raw PoB2 base64 code, or path to local .xml file. Omit to read latest local PoB2 build.
+    pub input: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ReadClipboardItemParams {
+    /// Optional pobb.in URL, PoB2 export code, or local XML path to compare the clipboard item against.
+    pub compare_pob: Option<String>,
+    /// Optional slot name (e.g. 'Weapon 1', 'Boots', 'Amulet'). Auto-detected if omitted.
+    pub compare_slot: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ResolvePassiveTreeParams {
+    /// Optional pobb.in URL, PoB2 export code, or local XML path. If omitted, provide node_ids or it reads the newest local PoB2 build.
+    pub pob_input: Option<String>,
+    /// Optional explicit array of passive node IDs instead of pob_input.
+    pub node_ids: Option<Vec<u32>>,
+    /// Optional keyword to filter nearest Notables/Keystones (e.g. 'Lightning', 'Bow', 'Accuracy', 'Evasion', 'Movement').
+    pub search: Option<String>,
+    /// Maximum passive points away to search (default 8, max 20).
+    pub max_hops: Option<usize>,
+    /// Optional explicit path to PoB2 tree.json (overrides POB2_TREE_JSON and auto-detection).
+    pub tree_path: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ParseItemParams {
+    /// Raw item tooltip text copied from Path of Exile 2.
+    pub text: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ReadClientLogParams {
+    /// Optional explicit path to PoE 2 Client.txt. Auto-detects standard Steam/Standalone paths or POE2_CLIENT_LOG.
+    pub log_path: Option<String>,
+    /// Kilobytes to read from the end of Client.txt (default 256).
+    pub tail_kb: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct FetchEconomyParams {
+    /// League name (defaults to POE2_LEAGUE env var or 'Standard').
+    pub league: Option<String>,
+    /// Economy category (default: 'Currency', e.g. 'Currency', 'Runes', 'Fragments').
+    pub category: Option<String>,
+    /// Optional substring filter (e.g. 'Exalted', 'Divine').
+    pub search: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct FetchGggCharacterParams {
+    /// Character name (defaults to POE2_CHARACTER env var).
+    pub character_name: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct Poe2Server {
+    tool_router: ToolRouter<Self>,
+}
+
+async fn run_blocking_json<T, F>(tool_name: &'static str, f: F) -> Result<CallToolResult, ErrorData>
+where
+    T: Serialize + Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    tracing::debug!(tool = tool_name, "handling tool call");
+    let joined = tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| ErrorData::internal_error(format!("Worker task failed: {}", e), None))?;
+
+    match joined {
+        Ok(val) => {
+            let text = serde_json::to_string_pretty(&val).map_err(|e| {
+                ErrorData::internal_error(format!("JSON serialize failed: {}", e), None)
+            })?;
+            Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
+        }
+        Err(msg) => {
+            tracing::warn!(tool = tool_name, error = %msg, "tool returned error");
+            Ok(CallToolResult::error(vec![ContentBlock::text(msg)]))
+        }
+    }
+}
+
+#[tool_router]
+impl Poe2Server {
+    pub fn new() -> Self {
+        Self {
+            tool_router: Self::tool_router(),
+        }
+    }
+
+    #[tool(
+        description = "Run a fast automated audit on a PoB2 build (pobb.in URL, raw PoB2 code, or newest local XML) to flag critical issues: support conflicts (like Brutality on elemental builds), low resists/life/hit chance, white/outdated gear, missing boot movespeed, and unused ascendancy synergies.",
+        annotations(read_only_hint = true, open_world_hint = true)
+    )]
+    async fn audit_build(
+        &self,
+        Parameters(params): Parameters<AuditBuildParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        run_blocking_json("audit_build", move || {
+            let env_dir = std::env::var("POB2_BUILDS_DIR").ok();
+            audit::audit_build(params.input.as_deref(), env_dir.as_deref())
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Compare two PoB2 builds (before vs after) and report exact stat deltas, changed gear slots, and added/removed passive node IDs.",
+        annotations(read_only_hint = true, open_world_hint = true)
+    )]
+    async fn diff_builds(
+        &self,
+        Parameters(params): Parameters<DiffBuildsParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        run_blocking_json("diff_builds", move || {
+            if params.before.trim().is_empty() {
+                return Err("Missing required argument 'before'".to_string());
+            }
+            let env_dir = std::env::var("POB2_BUILDS_DIR").ok();
+            audit::diff_builds(&params.before, params.after.as_deref(), env_dir.as_deref())
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Read the current OS clipboard (Ctrl+C on a currency, rune, essence, fragment, or omen in PoE 2) and look up its live exchange rate on poe.ninja's public PoE 2 economy API.",
+        annotations(read_only_hint = true, open_world_hint = true)
+    )]
+    async fn price_check_clipboard(
+        &self,
+        Parameters(params): Parameters<PriceCheckClipboardParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        run_blocking_json("price_check_clipboard", move || {
+            let league = params
+                .league
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| std::env::var("POE2_LEAGUE").ok())
+                .unwrap_or_else(|| "Standard".to_string());
+            clipboard::price_check_clipboard(&league, params.category.as_deref())
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Analyze the latest PoE 2 play session from local Client.txt: current zone, unique zones visited, deaths grouped by zone, level-ups, and recent trade whispers.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn session_stats(
+        &self,
+        Parameters(params): Parameters<SessionStatsParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        run_blocking_json("session_stats", move || {
+            let tail_kb = params.tail_kb.unwrap_or(1024);
+            log::session_stats(params.log_path.as_deref(), tail_kb)
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Decode a Path of Building 2 build from a pobb.in URL, raw PoB2 export code, or local .xml file (defaults to the newest XML in POB2_BUILDS_DIR). Returns level, class, stats, equipped items, skills/supports, and passive node count.",
+        annotations(read_only_hint = true, open_world_hint = true)
+    )]
+    async fn decode_pob2(
+        &self,
+        Parameters(params): Parameters<DecodePob2Params>,
+    ) -> Result<CallToolResult, ErrorData> {
+        run_blocking_json("decode_pob2", move || {
+            let env_dir = std::env::var("POB2_BUILDS_DIR").ok();
+            pob::decode_pob2(params.input.as_deref(), env_dir.as_deref())
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Read the current OS clipboard (after pressing Ctrl+C on an item in Path of Exile 2), parse its stats/DPS, and optionally compare it directly against an equipped slot from a PoB2 build or pobb.in URL.",
+        annotations(read_only_hint = true, open_world_hint = true)
+    )]
+    async fn read_clipboard_item(
+        &self,
+        Parameters(params): Parameters<ReadClipboardItemParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        run_blocking_json("read_clipboard_item", move || {
+            let env_dir = std::env::var("POB2_BUILDS_DIR").ok();
+            clipboard::read_and_parse_clipboard(
+                params.compare_pob.as_deref(),
+                params.compare_slot.as_deref(),
+                env_dir.as_deref(),
+            )
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Resolve allocated passive node IDs using local Path of Building 2 tree.json, list all allocated Notables/Keystones, and run shortest-path BFS to find nearest Jewel Sockets and Notables matching a search query (e.g. 'Lightning', 'Bow', 'Accuracy', 'Movement Speed').",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn resolve_passive_tree(
+        &self,
+        Parameters(params): Parameters<ResolvePassiveTreeParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        run_blocking_json("resolve_passive_tree", move || {
+            let max_hops = params.max_hops.unwrap_or(8);
+            let node_ids: Vec<u32> = if let Some(ids) = params.node_ids {
+                ids
+            } else {
+                let env_dir = std::env::var("POB2_BUILDS_DIR").ok();
+                let b = pob::decode_pob2(params.pob_input.as_deref(), env_dir.as_deref())?;
+                b.passive_nodes
+                    .iter()
+                    .filter_map(|s| s.parse::<u32>().ok())
+                    .collect()
+            };
+            tree::resolve_passive_tree(
+                &node_ids,
+                params.search.as_deref(),
+                max_hops,
+                params.tree_path.as_deref(),
+            )
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Parse a Path of Exile 2 item copied from in-game via Ctrl+C (supports Russian and English clients) and compute exact weapon DPS (pDPS, eDPS, chaosDPS, totalDPS), APS, crit, requirements, sockets, and mods.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn parse_item(
+        &self,
+        Parameters(params): Parameters<ParseItemParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        run_blocking_json("parse_item", move || {
+            if params.text.trim().is_empty() {
+                return Err("Missing required argument 'text'".to_string());
+            }
+            Ok(item::parse_poe2_item(&params.text))
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Read the tail of Path of Exile 2's local Client.txt log to see current zone/area, recent level-ups, deaths, and trade whispers.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn read_client_log(
+        &self,
+        Parameters(params): Parameters<ReadClientLogParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        run_blocking_json("read_client_log", move || {
+            let tail_kb = params.tail_kb.unwrap_or(256);
+            log::read_client_log(params.log_path.as_deref(), tail_kb)
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Query poe.ninja's public PoE 2 economy API for currency/rune/item exchange rates.",
+        annotations(read_only_hint = true, open_world_hint = true)
+    )]
+    async fn fetch_economy(
+        &self,
+        Parameters(params): Parameters<FetchEconomyParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        run_blocking_json("fetch_economy", move || {
+            let league = params
+                .league
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| std::env::var("POE2_LEAGUE").ok())
+                .unwrap_or_else(|| "Standard".to_string());
+            let category = params
+                .category
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "Currency".to_string());
+            api::fetch_poe2_economy(&league, &category, params.search.as_deref())
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Fetch live PoE 2 character data from GGG's official OAuth 2.1 API (requires POE_OAUTH_TOKEN env var).",
+        annotations(read_only_hint = true, open_world_hint = true)
+    )]
+    async fn fetch_ggg_character(
+        &self,
+        Parameters(params): Parameters<FetchGggCharacterParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        run_blocking_json("fetch_ggg_character", move || {
+            let char_name = params
+                .character_name
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| std::env::var("POE2_CHARACTER").ok())
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    "Pass 'character_name' or set POE2_CHARACTER env var.".to_string()
+                })?;
+            api::fetch_ggg_character(&char_name)
+        })
+        .await
+    }
+}
+
+#[tool_handler(router = self.tool_router)]
+impl ServerHandler for Poe2Server {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_resources()
+                .enable_prompts()
+                .build(),
+        )
+        .with_server_info(Implementation::new("poe2-mcp", env!("CARGO_PKG_VERSION")))
+        .with_instructions(
+            "Local Path of Exile 2 MCP assistant: PoB2 build decoding/auditing/diffing, passive tree BFS, in-game clipboard item parsing & price checks, Client.txt session stats, and poe.ninja economy.",
+        )
+    }
+
+    async fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, ErrorData> {
+        let mut build_res = Resource::new("poe2://build/latest", "Latest Local PoB2 Build");
+        build_res.description =
+            Some("Decoded summary of the newest local Path of Building 2 .xml build.".into());
+        build_res.mime_type = Some("application/json".into());
+
+        let mut session_res = Resource::new("poe2://session/current", "Current Play Session");
+        session_res.description =
+            Some("Current Path of Exile 2 play session summary parsed from Client.txt.".into());
+        session_res.mime_type = Some("application/json".into());
+
+        let mut econ_res = Resource::new("poe2://economy/currency", "PoE 2 Currency Economy");
+        econ_res.description =
+            Some("Cached poe.ninja Currency exchange overview for the configured league.".into());
+        econ_res.mime_type = Some("application/json".into());
+
+        Ok(ListResourcesResult::with_all_items(vec![
+            build_res,
+            session_res,
+            econ_res,
+        ]))
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, ErrorData> {
+        let uri = request.uri;
+        tracing::debug!(uri = %uri, "reading MCP resource");
+
+        let json_result = match uri.as_str() {
+            "poe2://build/latest" => tokio::task::spawn_blocking(|| {
+                let env_dir = std::env::var("POB2_BUILDS_DIR").ok();
+                let build = pob::decode_pob2(None, env_dir.as_deref())?;
+                serde_json::to_string_pretty(&build).map_err(|e| e.to_string())
+            })
+            .await
+            .map_err(|e| ErrorData::internal_error(format!("Worker failed: {}", e), None))?,
+            "poe2://session/current" => tokio::task::spawn_blocking(|| {
+                let stats = log::session_stats(None, 1024)?;
+                serde_json::to_string_pretty(&stats).map_err(|e| e.to_string())
+            })
+            .await
+            .map_err(|e| ErrorData::internal_error(format!("Worker failed: {}", e), None))?,
+            "poe2://economy/currency" => tokio::task::spawn_blocking(|| {
+                let league =
+                    std::env::var("POE2_LEAGUE").unwrap_or_else(|_| "Standard".to_string());
+                let data = api::fetch_poe2_economy(&league, "Currency", None)?;
+                serde_json::to_string_pretty(&data).map_err(|e| e.to_string())
+            })
+            .await
+            .map_err(|e| ErrorData::internal_error(format!("Worker failed: {}", e), None))?,
+            _ => {
+                return Err(ErrorData::resource_not_found(
+                    format!("Unknown resource URI: {}", uri),
+                    None,
+                ));
+            }
+        };
+
+        let text = json_result.map_err(|e| ErrorData::internal_error(e, None))?;
+        Ok(
+            ReadResourceResult::new(vec![ResourceContents::TextResourceContents {
+                uri,
+                mime_type: Some("application/json".into()),
+                text,
+                meta: None,
+            }])
+            .into(),
+        )
+    }
+
+    async fn list_prompts(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListPromptsResult, ErrorData> {
+        let audit_prompt = Prompt::new(
+            "audit_my_build",
+            Some("Audit a PoB2 build and prioritize concrete survivability, skill, and gear upgrades."),
+            Some(vec![
+                PromptArgument::new("input").with_description(
+                    "Optional pobb.in URL, PoB2 export code, or XML path (omit for latest local build).",
+                ),
+            ]),
+        );
+
+        let upgrade_prompt = Prompt::new(
+            "evaluate_clipboard_upgrade",
+            Some(
+                "Compare the item currently copied to the clipboard (Ctrl+C in PoE 2) against the equipped slot.",
+            ),
+            Some(vec![PromptArgument::new("compare_pob").with_description(
+                "Optional pobb.in URL, PoB2 code, or XML path to compare against.",
+            )]),
+        );
+
+        let passives_prompt = Prompt::new(
+            "plan_next_passives",
+            Some("Suggest the best next passive tree nodes and nearest Jewel Sockets for a build."),
+            Some(vec![
+                PromptArgument::new("focus").with_description(
+                    "Target stat/theme, e.g. 'Lightning', 'Evasion', 'Life', 'Crit'.",
+                ),
+                PromptArgument::new("points")
+                    .with_description("Approximate passive points budget (default: 6)."),
+            ]),
+        );
+
+        Ok(ListPromptsResult::with_all_items(vec![
+            audit_prompt,
+            upgrade_prompt,
+            passives_prompt,
+        ]))
+    }
+
+    async fn get_prompt(
+        &self,
+        request: GetPromptRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<GetPromptResponse, ErrorData> {
+        let arg = |key: &str| -> Option<String> {
+            request
+                .arguments
+                .as_ref()
+                .and_then(|m| m.get(key))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+
+        match request.name.as_str() {
+            "audit_my_build" => {
+                let target = arg("input")
+                    .map(|s| format!("the build at `{}`", s))
+                    .unwrap_or_else(|| "my newest local PoB2 build".into());
+                let text = format!(
+                    "Run `audit_build` and `decode_pob2` on {}. Summarize the build's stage, defenses, DPS, and skills, then list the top 5 highest-impact upgrades ordered by priority (critical fixes first, then cheap gear/gem/rune wins).",
+                    target
+                );
+                Ok(
+                    GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
+                        .with_description("Guided PoB2 build audit")
+                        .into(),
+                )
+            }
+            "evaluate_clipboard_upgrade" => {
+                let pob_hint = arg("compare_pob")
+                    .map(|s| format!(" with `compare_pob` set to `{}`", s))
+                    .unwrap_or_default();
+                let text = format!(
+                    "Call `read_clipboard_item`{} to inspect the item I just copied in Path of Exile 2. Compare its DPS, defenses, resists, and utility mods against my currently equipped slot and give a clear Equip / Skip / Craft verdict.",
+                    pob_hint
+                );
+                Ok(
+                    GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
+                        .with_description("Evaluate clipboard item upgrade")
+                        .into(),
+                )
+            }
+            "plan_next_passives" => {
+                let focus = arg("focus").unwrap_or_else(|| "damage and survivability".into());
+                let points = arg("points").unwrap_or_else(|| "6".into());
+                let text = format!(
+                    "Call `resolve_passive_tree` with `search` matching '{}' and `max_hops` = {}. Review my currently allocated Notables/Keystones, nearest Jewel Sockets, and matching Notables, then recommend the best path for my next {} passive points.",
+                    focus, points, points
+                );
+                Ok(
+                    GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
+                        .with_description("Plan next passive points")
+                        .into(),
+                )
+            }
+            other => Err(ErrorData::invalid_params(
+                format!("Unknown prompt: {}", other),
+                None,
+            )),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_registers_all_eleven_tools() {
+        let server = Poe2Server::new();
+        let tools = server.tool_router.list_all();
+        assert_eq!(tools.len(), 11);
+        let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
+        for expected in [
+            "audit_build",
+            "diff_builds",
+            "price_check_clipboard",
+            "session_stats",
+            "decode_pob2",
+            "read_clipboard_item",
+            "resolve_passive_tree",
+            "parse_item",
+            "read_client_log",
+            "fetch_economy",
+            "fetch_ggg_character",
+        ] {
+            assert!(
+                names.contains(&expected),
+                "missing tool '{}' in {:?}",
+                expected,
+                names
+            );
+        }
+    }
+}

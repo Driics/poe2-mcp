@@ -1,0 +1,25 @@
+[package]
+name = "poe2-mcp"
+version = "0.3.0"
+edition = "2024"
+description = "Fast local Rust MCP server for Path of Exile 2 (PoB2 decoder, pobb.in, Client.txt, item parser, economy & GGG OAuth API)"
+license = "MIT"
+
+[dependencies]
+arboard = "3"
+base64 = "0.22"
+flate2 = "1"
+quick-xml = "0.37"
+rmcp = { version = "3.16", features = ["server", "macros", "transport-io"] }
+schemars = "1.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+ureq = { version = "3", features = ["json"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true
