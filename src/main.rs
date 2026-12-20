@@ -2,6 +2,8 @@ mod api;
 mod audit;
 mod clipboard;
 mod craft;
+mod dashboard;
+mod history;
 mod item;
 mod log;
 mod meta;
@@ -10,6 +12,7 @@ mod server;
 mod sim;
 mod trade;
 mod tree;
+mod waystone;
 
 use rmcp::ServiceExt;
 use rmcp::transport::stdio;
@@ -151,6 +154,11 @@ fn run_doctor() {
         }
         _ => println!("[INFO] POE_SESSION_ID    : (not set, optional for Trade2)"),
     }
+
+    println!(
+        "[INFO] History SQLite DB : {}",
+        history::default_db_path().display()
+    );
 }
 
 fn run_init(args: &[String]) -> ExitCode {

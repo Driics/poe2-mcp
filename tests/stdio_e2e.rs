@@ -68,7 +68,7 @@ fn stdio_mcp_roundtrip_initialize_list_and_call() {
     let tools_resp = read_json(&mut stdout);
     assert_eq!(tools_resp["id"], 2);
     let tools = tools_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 17);
+    assert_eq!(tools.len(), 21);
 
     // 4. resources/list
     send_json(
@@ -82,7 +82,7 @@ fn stdio_mcp_roundtrip_initialize_list_and_call() {
     );
     let res_resp = read_json(&mut stdout);
     assert_eq!(res_resp["id"], 3);
-    assert_eq!(res_resp["result"]["resources"].as_array().unwrap().len(), 3);
+    assert_eq!(res_resp["result"]["resources"].as_array().unwrap().len(), 4);
 
     // 5. prompts/list
     send_json(
@@ -98,7 +98,7 @@ fn stdio_mcp_roundtrip_initialize_list_and_call() {
     assert_eq!(prompts_resp["id"], 4);
     assert_eq!(
         prompts_resp["result"]["prompts"].as_array().unwrap().len(),
-        3
+        4
     );
 
     // 6. tools/call parse_item

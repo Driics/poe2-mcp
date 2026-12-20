@@ -1,0 +1,436 @@
+use crate::clipboard::read_clipboard_text;
+use crate::pob::{PobBuildSummary, decode_pob2};
+use serde::Serialize;
+
+#[derive(Debug, Serialize)]
+pub struct WaystoneAuditReport {
+    pub name: String,
+    pub tier: Option<u32>,
+    pub is_corrupted: bool,
+    pub danger_score: u32,     // 0..=100
+    pub verdict: &'static str, // "safe" | "caution" | "dangerous" | "rip_reroll"
+    pub juice: WaystoneJuice,
+    pub dangers: Vec<WaystoneFinding>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build_context: Option<String>,
+}
+
+#[derive(Debug, Serialize, Default)]
+pub struct WaystoneJuice {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waystone_drop_chance_pct: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub item_rarity_pct: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub item_quantity_pct: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pack_size_pct: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delirium_pct: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revives_available: Option<u32>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct WaystoneFinding {
+    pub severity: &'static str, // "critical" | "warning" | "info"
+    pub category: &'static str,
+    pub mod_text: String,
+    pub reason: String,
+}
+
+pub fn audit_waystone(
+    explicit_text: Option<&str>,
+    pob_input: Option<&str>,
+    builds_dir_env: Option<&str>,
+) -> Result<WaystoneAuditReport, String> {
+    let raw = match explicit_text.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(t) => t.to_string(),
+        None => read_clipboard_text()?,
+    };
+    if raw.trim().is_empty() {
+        return Err("No Waystone text provided and clipboard is empty.".into());
+    }
+
+    let build = if pob_input.is_some() {
+        decode_pob2(pob_input, builds_dir_env).ok()
+    } else {
+        decode_pob2(None, builds_dir_env).ok()
+    };
+
+    Ok(analyze_waystone(&raw, build.as_ref()))
+}
+
+pub(crate) fn analyze_waystone(raw: &str, build: Option<&PobBuildSummary>) -> WaystoneAuditReport {
+    let mut name_lines = Vec::new();
+    let mut tier: Option<u32> = None;
+    let mut juice = WaystoneJuice::default();
+    let mut is_corrupted = false;
+    let mut dangers = Vec::new();
+    let mut score: u32 = 0;
+
+    let mut extra_damage_mods = 0usize;
+    let mut has_crit_chance = false;
+    let mut has_crit_bonus = false;
+    let mut has_minus_max_res = false;
+    let mut has_penetration = false;
+
+    let min_ele_res = build.and_then(|b| {
+        let f = b.stats.get("FireResist")?.parse::<f64>().ok()?;
+        let c = b.stats.get("ColdResist")?.parse::<f64>().ok()?;
+        let l = b.stats.get("LightningResist")?.parse::<f64>().ok()?;
+        Some(f.min(c).min(l))
+    });
+    let is_es_build = build
+        .and_then(|b| b.stats.get("EnergyShield")?.parse::<f64>().ok())
+        .is_some_and(|es| es > 1000.0);
+
+    let sections: Vec<Vec<&str>> = raw
+        .split("--------")
+        .map(|s| s.lines().map(str::trim).filter(|l| !l.is_empty()).collect())
+        .filter(|s: &Vec<&str>| !s.is_empty())
+        .collect();
+
+    if let Some(first) = sections.first() {
+        for &line in first {
+            if !line.starts_with("Item Class:")
+                && !line.starts_with("Класс предмета:")
+                && !line.starts_with("Rarity:")
+                && !line.starts_with("Редкость:")
+            {
+                name_lines.push(line);
+            }
+        }
+    }
+
+    for line in raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let low = line.to_lowercase();
+
+        if low == "corrupted" || low == "осквернено" {
+            is_corrupted = true;
+            continue;
+        }
+        if let Some(v) = strip_any(line, &["Waystone Tier:", "Уровень путеводного камня:"])
+        {
+            tier = parse_first_u32(v);
+            continue;
+        }
+        if let Some(v) = strip_any(
+            line,
+            &["Waystone Drop Chance:", "Шанс выпадения путеводных камней:"],
+        ) {
+            juice.waystone_drop_chance_pct = parse_first_i32(v);
+            continue;
+        }
+        if let Some(v) = strip_any(line, &["Revives Available:", "Доступно возрождений:"])
+        {
+            juice.revives_available = parse_first_u32(v);
+            continue;
+        }
+        if low.contains("increased rarity of items found")
+            || low.contains("повышение редкости найденных предметов")
+        {
+            juice.item_rarity_pct = parse_first_i32(line);
+        }
+        if low.contains("increased quantity of items found")
+            || low.contains("увеличение количества найденных предметов")
+        {
+            juice.item_quantity_pct = parse_first_i32(line);
+        }
+        if low.contains("increased pack size") || low.contains("увеличение размера групп")
+        {
+            juice.pack_size_pct = parse_first_i32(line);
+        }
+        if low.contains("delirious") || low.contains("делириум") {
+            let pct = parse_first_i32(line);
+            juice.delirium_pct = pct;
+            if pct.is_some_and(|p| p >= 40) {
+                score += 20;
+                dangers.push(WaystoneFinding {
+                    severity: "warning",
+                    category: "delirium",
+                    mod_text: line.to_string(),
+                    reason: "High Delirium % heavily scales monster damage and damage reduction."
+                        .into(),
+                });
+            }
+        }
+
+        // Danger rule evaluation
+        if (low.contains("maximum player resistances")
+            || low.contains("к максимуму сопротивлений игроков"))
+            && (low.contains('-') || low.contains("minus") || low.contains("уменьш"))
+        {
+            has_minus_max_res = true;
+            score += 35;
+            dangers.push(WaystoneFinding {
+                severity: "critical",
+                category: "resistances",
+                mod_text: line.to_string(),
+                reason: "Lowered max resistances multiplies all incoming elemental damage (e.g. -10% max res = +40% ele damage taken)."
+                    .into(),
+            });
+        } else if low.contains("penetrate") && low.contains("resistance")
+            || (low.contains("пробивают") && low.contains("сопротивлен"))
+        {
+            has_penetration = true;
+            score += 30;
+            dangers.push(WaystoneFinding {
+                severity: "critical",
+                category: "resistances",
+                mod_text: line.to_string(),
+                reason: "Monster elemental penetration bypasses resistance cap and causes sudden one-shots."
+                    .into(),
+            });
+        } else if low.contains("elemental weakness") || low.contains("уязвимостью к стихиям")
+        {
+            let sev = if min_ele_res.is_some_and(|r| r < 90.0) {
+                score += 25;
+                "critical"
+            } else {
+                score += 12;
+                "warning"
+            };
+            dangers.push(WaystoneFinding {
+                severity: sev,
+                category: "curse",
+                mod_text: line.to_string(),
+                reason: if min_ele_res.is_some_and(|r| r < 90.0) {
+                    "Your build is not heavily overcapped on elemental resists — Elemental Weakness will drop you below 75%."
+                        .into()
+                } else {
+                    "Curses players with Elemental Weakness (make sure resists are overcapped or bring curse removal)."
+                        .into()
+                },
+            });
+        } else if (low.contains("extra fire damage")
+            || low.contains("extra cold damage")
+            || low.contains("extra lightning damage")
+            || low.contains("extra chaos damage")
+            || low.contains("дополнительного урона от огня")
+            || low.contains("дополнительного урона от холода")
+            || low.contains("дополнительного урона от молнии")
+            || low.contains("дополнительного урона хаосом"))
+            && (low.contains("monsters") || low.contains("монстр"))
+        {
+            extra_damage_mods += 1;
+            score += 15;
+            dangers.push(WaystoneFinding {
+                severity: "warning",
+                category: "damage",
+                mod_text: line.to_string(),
+                reason: "Adds extra elemental/chaos damage to monster hits.".into(),
+            });
+        } else if (low.contains("critical hit chance") || low.contains("шанс крит"))
+            && (low.contains("monsters") || low.contains("монстр"))
+        {
+            has_crit_chance = true;
+            score += 15;
+            dangers.push(WaystoneFinding {
+                severity: "warning",
+                category: "crit",
+                mod_text: line.to_string(),
+                reason: "Monsters crit much more frequently (very dangerous when paired with crit bonus or extra damage)."
+                    .into(),
+            });
+        } else if (low.contains("critical damage bonus") || low.contains("множитель крит"))
+            && (low.contains("monsters") || low.contains("монстр"))
+        {
+            has_crit_bonus = true;
+            score += 15;
+            dangers.push(WaystoneFinding {
+                severity: "warning",
+                category: "crit",
+                mod_text: line.to_string(),
+                reason: "Higher monster critical damage multiplier.".into(),
+            });
+        } else if low.contains("less recovery rate")
+            || low.contains("снижение скорости восстановления")
+        {
+            score += if is_es_build { 25 } else { 18 };
+            dangers.push(WaystoneFinding {
+                severity: if is_es_build { "critical" } else { "warning" },
+                category: "recovery",
+                mod_text: line.to_string(),
+                reason: "Severely cuts life regeneration, leech, and Energy Shield recharge rate."
+                    .into(),
+            });
+        } else if (low.contains("additional projectiles") || low.contains("дополнительных снаряд"))
+            && (low.contains("monsters") || low.contains("монстр"))
+        {
+            score += 18;
+            dangers.push(WaystoneFinding {
+                severity: "warning",
+                category: "projectiles",
+                mod_text: line.to_string(),
+                reason:
+                    "Extra monster projectiles can shotgun in tight corridors and Ritual/Breach."
+                        .into(),
+            });
+        } else if low.contains("burning ground")
+            || low.contains("chilled ground")
+            || low.contains("shocked ground")
+            || low.contains("горящая земля")
+            || low.contains("охлаждённая земля")
+            || low.contains("шокирующая земля")
+        {
+            score += 12;
+            dangers.push(WaystoneFinding {
+                severity: "warning",
+                category: "ground_effect",
+                mod_text: line.to_string(),
+                reason: "Ground hazards apply constant DoT, Chill, or Shock (especially punishing for ES recharge)."
+                    .into(),
+            });
+        } else if (low.contains("monsters deal") && low.contains("increased damage"))
+            || (low.contains("монстры наносят") && low.contains("увеличенный урон"))
+        {
+            score += 14;
+            dangers.push(WaystoneFinding {
+                severity: "warning",
+                category: "damage",
+                mod_text: line.to_string(),
+                reason: "Flat multiplier to all monster damage.".into(),
+            });
+        }
+    }
+
+    // Lethal combo escalations
+    if extra_damage_mods >= 2 {
+        score += 20;
+        dangers.push(WaystoneFinding {
+            severity: "critical",
+            category: "combo",
+            mod_text: format!("{}x Extra Damage mods stacked", extra_damage_mods),
+            reason: "Multiple 'Gain Extra Damage' mods stack into extreme burst damage.".into(),
+        });
+    }
+    if has_crit_chance && has_crit_bonus {
+        score += 15;
+        dangers.push(WaystoneFinding {
+            severity: "critical",
+            category: "combo",
+            mod_text: "Monster Crit Chance + Crit Bonus combo".into(),
+            reason: "Combined crit chance and crit damage bonus is a classic one-shot rip combo."
+                .into(),
+        });
+    }
+    if has_minus_max_res && (has_penetration || extra_damage_mods >= 1) {
+        score += 20;
+        dangers.push(WaystoneFinding {
+            severity: "critical",
+            category: "combo",
+            mod_text: "Minus Max Res + Elemental Penetration/Extra Damage".into(),
+            reason: "Multiplicative elemental lethality — strongly consider skipping or rerolling."
+                .into(),
+        });
+    }
+
+    let danger_score = score.min(100);
+    let verdict = match danger_score {
+        0..=19 => "safe",
+        20..=44 => "caution",
+        45..=69 => "dangerous",
+        _ => "rip_reroll",
+    };
+
+    let build_context =
+        build.map(|b| format!("Level {} {} ({})", b.level, b.class_name, b.ascendancy));
+
+    WaystoneAuditReport {
+        name: name_lines.join(" — "),
+        tier,
+        is_corrupted,
+        danger_score,
+        verdict,
+        juice,
+        dangers,
+        build_context,
+    }
+}
+
+fn strip_any<'a>(line: &'a str, prefixes: &[&str]) -> Option<&'a str> {
+    for p in prefixes {
+        if let Some(rest) = line.strip_prefix(p) {
+            return Some(rest.trim());
+        }
+    }
+    None
+}
+
+fn parse_first_u32(s: &str) -> Option<u32> {
+    let digits: String = s
+        .chars()
+        .skip_while(|c| !c.is_ascii_digit())
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse().ok()
+}
+
+fn parse_first_i32(s: &str) -> Option<i32> {
+    let bytes = s.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b.is_ascii_digit() {
+            let neg = i > 0 && bytes[i - 1] == b'-';
+            let digits: String = s[i..].chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(v) = digits.parse::<i32>() {
+                return Some(if neg { -v } else { v });
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audit_waystone_detects_lethal_combo_and_juice() {
+        let raw = "\
+Item Class: Waystones
+Rarity: Rare
+Blighted Path
+Waystone (Tier 15)
+--------
+Waystone Tier: 15
+Waystone Drop Chance: +210%
+--------
+-12% maximum Player Resistances
+Monsters Penetrate 15% Elemental Resistances
+Monsters gain 35% of Damage as Extra Lightning Damage
+Monsters have +300% increased Critical Hit Chance
++40% to Monster Critical Damage Bonus
+65% increased Rarity of Items found in this Area
+--------
+Corrupted
+";
+        let report = analyze_waystone(raw, None);
+        assert_eq!(report.tier, Some(15));
+        assert!(report.is_corrupted);
+        assert_eq!(report.juice.waystone_drop_chance_pct, Some(210));
+        assert_eq!(report.juice.item_rarity_pct, Some(65));
+        assert_eq!(report.verdict, "rip_reroll");
+        assert!(report.danger_score >= 70);
+        assert!(report.dangers.iter().any(|d| d.category == "combo"));
+    }
+
+    #[test]
+    fn audit_waystone_marks_clean_map_safe() {
+        let raw = "\
+Item Class: Waystones
+Rarity: Magic
+Waystone (Tier 10)
+--------
+Waystone Tier: 10
+Waystone Drop Chance: +60%
+--------
+25% increased Pack Size
+30% increased Rarity of Items found in this Area
+";
+        let report = analyze_waystone(raw, None);
+        assert_eq!(report.verdict, "safe");
+        assert_eq!(report.danger_score, 0);
+        assert_eq!(report.juice.pack_size_pct, Some(25));
+    }
+}

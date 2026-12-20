@@ -16,7 +16,7 @@ Fast, cross-platform local **Model Context Protocol (MCP)** server written in Ru
 
 ## Features
 
-### 17 MCP Tools
+### 21 MCP Tools
 | Category | Tool | What it does |
 | --- | --- | --- |
 | **PoB 2 Builds** | `decode_pob2` | Decodes `pobb.in/<id>`, raw PoB2 export codes, or the newest local `.xml` build (respecting `activeItemSet`, `activeSpec`, `activeSkillSet`). |
@@ -35,11 +35,15 @@ Fast, cross-platform local **Model Context Protocol (MCP)** server written in Ru
 | **Client.txt & Live** | `read_client_log` | Reads the tail of local `Client.txt` for current zone, recent level-ups, deaths, and trade whispers. |
 | | `session_stats` | Summarizes the latest play session: unique zones, deaths grouped by zone, level-ups, and whispers. |
 | | `farming_stats` | Live farming metrics: session duration, combat zones/maps per hour, avg zone time, hideout time %, and per-run deaths. |
+| | `audit_waystone` | Audits a copied Waystone/Map (`Ctrl+C`, EN/RU) for lethal mods & combos (`-max res`, penetration, Elemental Weakness vs overcap, crit+extra damage, less recovery) and juice stats. |
 | | `fetch_ggg_character` | Fetches live character data from GGG's official OAuth 2.1 API (`POE_OAUTH_TOKEN`). |
+| **History & UI** | `record_snapshot` | Saves timestamped PoB2 build stats and/or `Client.txt` farming sessions into local SQLite (`history.db`) with delta vs previous snapshot. |
+| | `get_progress_history` | Returns historical build snapshots, DPS/Life/ES/EHP trends, and aggregate farming totals from SQLite. |
+| | `export_dashboard` | Generates a self-contained dark-fantasy HTML build dashboard (stats, resistance bars, audit, gear, skills, and SQLite history). |
 
-### 3 MCP Resources & 3 Prompts
-- **Resources:** `poe2://build/latest`, `poe2://session/current`, `poe2://economy/currency`
-- **Prompts:** `audit_my_build`, `evaluate_clipboard_upgrade`, `plan_next_passives`
+### 4 MCP Resources & 4 Prompts
+- **Resources:** `poe2://build/latest`, `poe2://session/current`, `poe2://economy/currency`, `poe2://history/progress`
+- **Prompts:** `audit_my_build`, `evaluate_clipboard_upgrade`, `plan_next_passives`, `check_waystone_safety`
 
 ---
 
@@ -91,6 +95,7 @@ Manual JSON example:
 | `POE2_CHARACTER` | Default character name for `fetch_ggg_character` |
 | `POE_OAUTH_TOKEN` | GGG OAuth 2.1 Bearer token (`scope: account:characters`) |
 | `POE_SESSION_ID` | Optional `POESESSID` cookie for official Trade2 API |
+| `POE2_HISTORY_DB` | Optional explicit path to SQLite progress history DB |
 | `RUST_LOG` | Tracing log filter written to `stderr` (default: `info`) |
 
 ---

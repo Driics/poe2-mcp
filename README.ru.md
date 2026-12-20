@@ -12,7 +12,7 @@
 
 Быстрый кроссплатформенный локальный MCP-сервер на Rust (`rmcp` + `tokio`) для **Path of Exile 2**.
 
-## Инструменты (17 Tools)
+## Инструменты (21 Tool)
 
 - **`audit_build`** — автоматический аудит билда с учётом фазы (`campaign`/`endgame`): конфликты саппортов (`Brutality`), капы стихийных резистов и Chaos Resist, CI/ES-совместимая проверка ХП, белые/устаревшие слоты, скорость бега на сапогах, чармы и уровни камней.
 - **`diff_builds`** — сравнение двух билдов (`before` vs `after`): дельты статов, дифф модов внутри слота (рекрафт), изменения скиллов/саппортов и расшифрованные названия добавленных/убранных нод дерева.
@@ -26,14 +26,17 @@
 - **`resolve_passive_tree`** — кеширует локальный `tree.json` из PoB 2, расшифровывает взятые Notables/Keystones и ищет через BFS ближайшие Jewel Sockets и узлы по запросу (не заходя в чужие Возвышения).
 - **`parse_item`** — парсит скопированную вещь (RU/EN) и предметы из PoB XML: `pDPS`/`eDPS`/`chaosDPS`/`totalDPS`, защиту (`Armour`/`Evasion`/`ES`/`Block`/`Spirit`) и сводку модов.
 - **`read_client_log`** / **`session_stats`** / **`farming_stats`** — читает локальный `Client.txt`, собирает сводку сессии и метрики фарма (карты/час, среднее время зоны, % времени в убежище, смерти по забегам).
+- **`audit_waystone`** — проверка скопированного Waystone/карты (`Ctrl+C`, EN/RU) на смертельные моды и комбо (минус макс рез, пробитие, Elemental Weakness против оверкапа, крит+экстра урон, анти-реген) + оценка профитности.
+- **`record_snapshot`** / **`get_progress_history`** — сохраняет снапшоты билда и фарм-сессий в локальную SQLite БД и считает тренды роста DPS/Life/ES/EHP и статистику фарма.
+- **`export_dashboard`** — генерирует автономный тёмно-золотой HTML-дашборд билда (статы, полоски резистов, аудит, шмот, скиллы и SQLite-история).
 - **`compare_meta_builds`** — сравнение билда с метой `poe.ninja` и генерация прямой отфильтрованной ссылки.
 - **`fetch_economy`** — кешированный (5 мин) запрос публичного API экономики `poe.ninja`.
 - **`fetch_ggg_character`** — получает живые данные персонажа через официальный GGG OAuth 2.1 API (`POE_OAUTH_TOKEN`).
 
 ## MCP Resources и Prompts
 
-- **Resources:** `poe2://build/latest`, `poe2://session/current`, `poe2://economy/currency`
-- **Prompts:** `audit_my_build`, `evaluate_clipboard_upgrade`, `plan_next_passives`
+- **Resources:** `poe2://build/latest`, `poe2://session/current`, `poe2://economy/currency`, `poe2://history/progress`
+- **Prompts:** `audit_my_build`, `evaluate_clipboard_upgrade`, `plan_next_passives`, `check_waystone_safety`
 
 ## Быстрый старт
 

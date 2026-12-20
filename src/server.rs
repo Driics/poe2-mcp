@@ -1,4 +1,7 @@
-use crate::{api, audit, clipboard, craft, item, log, meta, pob, sim, trade, tree};
+use crate::{
+    api, audit, clipboard, craft, dashboard, history, item, log, meta, pob, sim, trade, tree,
+    waystone,
+};
 use rmcp::{
     ErrorData, RoleServer, ServerHandler,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
@@ -190,6 +193,38 @@ pub struct SimulateUpgradeParams {
     pub pob_input: Option<String>,
     /// Optional target slot name (e.g. 'Weapon 1', 'Boots', 'Body Armour'). Auto-detected if omitted.
     pub slot: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AuditWaystoneParams {
+    /// Optional raw Waystone tooltip text. Omit to read from the OS clipboard (Ctrl+C on a Waystone in PoE 2).
+    pub text: Option<String>,
+    /// Optional pobb.in URL, PoB2 code, or XML path for build-specific danger checks (resist overcap, ES recovery).
+    pub pob_input: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct RecordSnapshotParams {
+    /// Optional pobb.in URL, PoB2 export code, or local XML path (omit for newest local PoB2 build).
+    pub pob_input: Option<String>,
+    /// Also record the latest Client.txt farming session metrics (default true).
+    pub include_farming: Option<bool>,
+    /// Optional explicit path to Client.txt.
+    pub log_path: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct GetProgressHistoryParams {
+    /// Maximum number of recent build snapshots and farming sessions to return (default 20, max 100).
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ExportDashboardParams {
+    /// Optional pobb.in URL, PoB2 export code, or local XML path (omit for newest local PoB2 build).
+    pub pob_input: Option<String>,
+    /// Optional output .html file path (defaults to local app data poe2-mcp/dashboard.html).
+    pub output_path: Option<String>,
 }
 
 #[derive(Clone)]
@@ -553,6 +588,79 @@ impl Poe2Server {
         })
         .await
     }
+
+    #[tool(
+        description = "Audit a Path of Exile 2 Waystone/Map (from clipboard Ctrl+C or raw text, EN/RU) for lethal mods and combos (-max res, penetration, Elemental Weakness vs overcap, crit+extra damage, less recovery) and juice stats (drop chance, rarity, pack size, delirium).",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn audit_waystone(
+        &self,
+        Parameters(params): Parameters<AuditWaystoneParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        run_blocking_json("audit_waystone", move || {
+            let env_dir = std::env::var("POB2_BUILDS_DIR").ok();
+            waystone::audit_waystone(
+                params.text.as_deref(),
+                params.pob_input.as_deref(),
+                env_dir.as_deref(),
+            )
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Save a timestamped snapshot of your current PoB2 build stats and/or Client.txt farming session into the local SQLite history database and return deltas vs the previous snapshot.",
+        annotations(read_only_hint = false, open_world_hint = false)
+    )]
+    async fn record_snapshot(
+        &self,
+        Parameters(params): Parameters<RecordSnapshotParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        run_blocking_json("record_snapshot", move || {
+            let env_dir = std::env::var("POB2_BUILDS_DIR").ok();
+            history::record_snapshot(
+                params.pob_input.as_deref(),
+                params.include_farming.unwrap_or(true),
+                params.log_path.as_deref(),
+                env_dir.as_deref(),
+                None,
+            )
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Read historical PoB2 build snapshots and farming sessions from the local SQLite database with DPS/Life/ES/EHP progression trends and aggregate farming totals.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn get_progress_history(
+        &self,
+        Parameters(params): Parameters<GetProgressHistoryParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        run_blocking_json("get_progress_history", move || {
+            history::get_progress_history(params.limit.unwrap_or(20), None)
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Generate a self-contained dark-fantasy HTML build dashboard (stats, resistance bars, audit findings, gear, skills, and SQLite progress history) and save it to disk.",
+        annotations(read_only_hint = false, open_world_hint = false)
+    )]
+    async fn export_dashboard(
+        &self,
+        Parameters(params): Parameters<ExportDashboardParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        run_blocking_json("export_dashboard", move || {
+            let env_dir = std::env::var("POB2_BUILDS_DIR").ok();
+            dashboard::export_dashboard(
+                params.pob_input.as_deref(),
+                params.output_path.as_deref(),
+                env_dir.as_deref(),
+            )
+        })
+        .await
+    }
 }
 
 #[tool_handler(router = self.tool_router)]
@@ -591,10 +699,16 @@ impl ServerHandler for Poe2Server {
             Some("Cached poe.ninja Currency exchange overview for the configured league.".into());
         econ_res.mime_type = Some("application/json".into());
 
+        let mut hist_res = Resource::new("poe2://history/progress", "Build & Farming History");
+        hist_res.description =
+            Some("Historical build snapshots and farming sessions from local SQLite DB.".into());
+        hist_res.mime_type = Some("application/json".into());
+
         Ok(ListResourcesResult::with_all_items(vec![
             build_res,
             session_res,
             econ_res,
+            hist_res,
         ]))
     }
 
@@ -624,6 +738,12 @@ impl ServerHandler for Poe2Server {
                 let league = api::resolve_active_league(None);
                 let data = api::fetch_poe2_economy(&league, "Currency", None)?;
                 serde_json::to_string_pretty(&data).map_err(|e| e.to_string())
+            })
+            .await
+            .map_err(|e| ErrorData::internal_error(format!("Worker failed: {}", e), None))?,
+            "poe2://history/progress" => tokio::task::spawn_blocking(|| {
+                let report = history::get_progress_history(20, None)?;
+                serde_json::to_string_pretty(&report).map_err(|e| e.to_string())
             })
             .await
             .map_err(|e| ErrorData::internal_error(format!("Worker failed: {}", e), None))?,
@@ -684,10 +804,21 @@ impl ServerHandler for Poe2Server {
             ]),
         );
 
+        let waystone_prompt = Prompt::new(
+            "check_waystone_safety",
+            Some("Audit the Waystone copied to clipboard (Ctrl+C) for lethal mods against your current build."),
+            Some(vec![
+                PromptArgument::new("pob_input").with_description(
+                    "Optional pobb.in URL, PoB2 code, or XML path to check resist overcap and ES recovery.",
+                ),
+            ]),
+        );
+
         Ok(ListPromptsResult::with_all_items(vec![
             audit_prompt,
             upgrade_prompt,
             passives_prompt,
+            waystone_prompt,
         ]))
     }
 
@@ -749,6 +880,20 @@ impl ServerHandler for Poe2Server {
                         .into(),
                 )
             }
+            "check_waystone_safety" => {
+                let pob_hint = arg("pob_input")
+                    .map(|s| format!(" with `pob_input` set to `{}`", s))
+                    .unwrap_or_default();
+                let text = format!(
+                    "Call `audit_waystone`{} on the Waystone I just copied in Path of Exile 2. Explain any lethal mod combos for my build, summarize the map juice (drop chance, rarity, pack size, delirium), and give a clear Run / Caution / Reroll verdict.",
+                    pob_hint
+                );
+                Ok(
+                    GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
+                        .with_description("Audit copied Waystone safety")
+                        .into(),
+                )
+            }
             other => Err(ErrorData::invalid_params(
                 format!("Unknown prompt: {}", other),
                 None,
@@ -762,10 +907,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn server_registers_all_seventeen_tools() {
+    fn server_registers_all_twenty_one_tools() {
         let server = Poe2Server::new();
         let tools = server.tool_router.list_all();
-        assert_eq!(tools.len(), 17);
+        assert_eq!(tools.len(), 21);
         let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
         for expected in [
             "audit_build",
@@ -785,6 +930,10 @@ mod tests {
             "compare_meta_builds",
             "craft_advisor",
             "simulate_upgrade",
+            "audit_waystone",
+            "record_snapshot",
+            "get_progress_history",
+            "export_dashboard",
         ] {
             assert!(
                 names.contains(&expected),
