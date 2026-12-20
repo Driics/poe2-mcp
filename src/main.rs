@@ -1,11 +1,13 @@
 mod api;
 mod audit;
 mod clipboard;
+mod craft;
 mod item;
 mod log;
 mod meta;
 mod pob;
 mod server;
+mod sim;
 mod trade;
 mod tree;
 
@@ -125,8 +127,11 @@ fn run_doctor() {
         Err(e) => println!("[WARN] OS Clipboard      : {}", e),
     }
 
-    let league = std::env::var("POE2_LEAGUE").unwrap_or_else(|_| "Standard (default)".into());
-    println!("[INFO] POE2_LEAGUE       : {}", league);
+    let league = match std::env::var("POE2_LEAGUE") {
+        Ok(l) if !l.trim().is_empty() => format!("{} (from POE2_LEAGUE)", l),
+        _ => format!("{} (auto-detected)", api::resolve_active_league(None)),
+    };
+    println!("[INFO] Active League     : {}", league);
 
     match std::env::var("POE2_CHARACTER") {
         Ok(c) if !c.trim().is_empty() => println!("[INFO] POE2_CHARACTER    : {}", c),

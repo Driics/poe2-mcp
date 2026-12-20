@@ -12,12 +12,14 @@
 
 Быстрый кроссплатформенный локальный MCP-сервер на Rust (`rmcp` + `tokio`) для **Path of Exile 2**.
 
-## Инструменты (15 Tools)
+## Инструменты (17 Tools)
 
 - **`audit_build`** — автоматический аудит билда с учётом фазы (`campaign`/`endgame`): конфликты саппортов (`Brutality`), капы стихийных резистов и Chaos Resist, CI/ES-совместимая проверка ХП, белые/устаревшие слоты, скорость бега на сапогах, чармы и уровни камней.
 - **`diff_builds`** — сравнение двух билдов (`before` vs `after`): дельты статов, дифф модов внутри слота (рекрафт), изменения скиллов/саппортов и расшифрованные названия добавленных/убранных нод дерева.
 - **`decode_pob2`** — мгновенно (без браузера) скачивает и декодирует `pobb.in/<id>`, сырой код PoB 2 или последний локальный `.xml` билд (с учётом `activeItemSet`/`activeSpec`/`activeSkillSet`).
 - **`read_clipboard_item`** — читает буфер обмена (`Ctrl+C` в игре), парсит DPS/защиту/суммы модов и сравнивает с надетым слотом из PoB 2 с предупреждениями о поломке капов.
+- **`simulate_upgrade`** — симулирует примерку вещи (`Ctrl+C` или текст) на PoB2 билд: считает проекцию Total DPS, Life/ES, EHP (с учётом капа резистов 75%), дельту скорости бега и вердикт (`clear_upgrade` / `sidegrade` / `downgrade`).
+- **`craft_advisor`** — строит пошаговый план докрафта базы (`Quality`, `Artificer's Orb`, руны/ядра душ, эссенции, Regal, Exalted, омены) с учётом актуальных цен валют.
 - **`price_check_clipboard`** — читает буфер обмена (`Ctrl+C` по валюте, руне, эссенции, фрагменту) и проверяет курс на `poe.ninja` (включая RU→EN перевод).
 - **`search_trade`** — поиск апгрейдов через официальный Trade2 API (`pathofexile.com/api/trade2`) с rate-limiter, фильтрами по DPS/защите/ХП/резистам/цене и готовой ссылкой на трейд.
 - **`price_check_rare`** — автоматическая оценка редкой вещи из буфера обмена (`Ctrl+C`) или текста через Trade2 API (ослабляет роллы на 15% и возвращает похожие лоты).
@@ -51,7 +53,7 @@ poe2-mcp init --client antigravity --write
 - `POB2_BUILDS_DIR` — папка с `.xml` билдами Path of Building 2.
 - `POB2_TREE_JSON` — явный путь к `tree.json` из Path of Building 2.
 - `POE2_CLIENT_LOG` — путь к `Client.txt` клиента Path of Exile 2.
-- `POE2_LEAGUE` — лига по умолчанию для `poe.ninja` и Trade2 (по умолчанию `Standard`).
+- `POE2_LEAGUE` — явная лига для `poe.ninja` и Trade2 (если не задана — определяется автоматически с `poe.ninja`).
 - `POE2_CHARACTER` — имя персонажа по умолчанию для `fetch_ggg_character`.
 - `POE_OAUTH_TOKEN` — токен GGG OAuth 2.1 (`scope: account:characters`).
 - `POE_SESSION_ID` — опциональная cookie `POESESSID` для официального Trade2 API.

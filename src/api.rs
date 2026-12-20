@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 const HTTP_TIMEOUT_SECS: u64 = 12;
 const MAX_HTTP_BODY_BYTES: u64 = 10 * 1024 * 1024;
 const ECONOMY_CACHE_TTL_SECS: u64 = 300;
+const LEAGUE_CACHE_TTL_SECS: u64 = 1800;
 const MAX_CACHE_ENTRIES: usize = 64;
 
 struct CacheEntry {
@@ -118,6 +119,46 @@ pub fn fetch_ggg_character(character_name: &str) -> Result<Value, String> {
         url_encode_segment(character_name)
     );
     http_get_json(&url, Some(&token))
+}
+
+pub fn resolve_active_league(explicit: Option<&str>) -> String {
+    if let Some(l) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return l.to_string();
+    }
+    if let Ok(env_l) = std::env::var("POE2_LEAGUE")
+        && !env_l.trim().is_empty()
+    {
+        return env_l.trim().to_string();
+    }
+    detect_live_challenge_league().unwrap_or_else(|| "Standard".to_string())
+}
+
+pub fn detect_live_challenge_league() -> Option<String> {
+    let url = "https://poe.ninja/poe2/api/data/build-index-state";
+    let data = http_get_json_cached(url, None, LEAGUE_CACHE_TTL_SECS).ok()?;
+    pick_primary_challenge_league(&data)
+}
+
+pub(crate) fn pick_primary_challenge_league(data: &Value) -> Option<String> {
+    let builds = data.get("leagueBuilds")?.as_array()?;
+    let mut fallback: Option<String> = None;
+
+    for entry in builds {
+        let Some(name) = entry.get("leagueName").and_then(Value::as_str) else {
+            continue;
+        };
+        let low = name.to_lowercase();
+        if fallback.is_none() {
+            fallback = Some(name.to_string());
+        }
+        let is_standard = low.contains("standard");
+        let is_hc = low.contains("hardcore") || low.starts_with("hc ");
+        let is_ssf = low.contains("ssf");
+        if !is_standard && !is_hc && !is_ssf {
+            return Some(name.to_string());
+        }
+    }
+    fallback
 }
 
 pub fn fetch_poe2_economy(
@@ -254,5 +295,21 @@ mod tests {
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0]["id"], "exalted");
         assert_eq!(matches[0]["name"], "Exalted Orb");
+    }
+
+    #[test]
+    fn pick_primary_challenge_league_skips_standard_hc_ssf() {
+        let data = serde_json::json!({
+            "leagueBuilds": [
+                { "leagueName": "Standard" },
+                { "leagueName": "HC Dawn of the Hunt" },
+                { "leagueName": "SSF Dawn of the Hunt" },
+                { "leagueName": "Dawn of the Hunt" }
+            ]
+        });
+        assert_eq!(
+            pick_primary_challenge_league(&data).as_deref(),
+            Some("Dawn of the Hunt")
+        );
     }
 }

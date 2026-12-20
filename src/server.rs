@@ -1,4 +1,4 @@
-use crate::{api, audit, clipboard, item, log, meta, pob, trade, tree};
+use crate::{api, audit, clipboard, craft, item, log, meta, pob, sim, trade, tree};
 use rmcp::{
     ErrorData, RoleServer, ServerHandler,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
@@ -162,7 +162,7 @@ pub struct PriceCheckRareParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct CompareMetaBuildsParams {
-    /// League name (defaults to POE2_LEAGUE or 'Standard').
+    /// League name (defaults to POE2_LEAGUE or auto-detected active league).
     pub league: Option<String>,
     /// Optional ascendancy name (auto-detected from PoB2 build if omitted).
     pub ascendancy: Option<String>,
@@ -170,6 +170,26 @@ pub struct CompareMetaBuildsParams {
     pub skill: Option<String>,
     /// Optional pobb.in URL, PoB2 export code, or XML path to compare against meta.
     pub pob_input: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CraftAdvisorParams {
+    /// Optional raw item tooltip text. Omit to read from the OS clipboard (Ctrl+C in PoE 2).
+    pub text: Option<String>,
+    /// Optional crafting goal: 'auto', 'phys_dps', 'ele_dps', 'es_defense', 'life_res', 'movespeed'.
+    pub goal: Option<String>,
+    /// Optional league name for live crafting currency prices (auto-detected if omitted).
+    pub league: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SimulateUpgradeParams {
+    /// Optional raw candidate item tooltip text. Omit to read from the OS clipboard (Ctrl+C in PoE 2).
+    pub text: Option<String>,
+    /// Optional pobb.in URL, PoB2 export code, or local XML path (omit for newest local PoB2 build).
+    pub pob_input: Option<String>,
+    /// Optional target slot name (e.g. 'Weapon 1', 'Boots', 'Body Armour'). Auto-detected if omitted.
+    pub slot: Option<String>,
 }
 
 #[derive(Clone)]
@@ -251,11 +271,7 @@ impl Poe2Server {
         Parameters(params): Parameters<PriceCheckClipboardParams>,
     ) -> Result<CallToolResult, ErrorData> {
         run_blocking_json("price_check_clipboard", move || {
-            let league = params
-                .league
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| std::env::var("POE2_LEAGUE").ok())
-                .unwrap_or_else(|| "Standard".to_string());
+            let league = api::resolve_active_league(params.league.as_deref());
             clipboard::price_check_clipboard(&league, params.category.as_deref())
         })
         .await
@@ -381,11 +397,7 @@ impl Poe2Server {
         Parameters(params): Parameters<FetchEconomyParams>,
     ) -> Result<CallToolResult, ErrorData> {
         run_blocking_json("fetch_economy", move || {
-            let league = params
-                .league
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| std::env::var("POE2_LEAGUE").ok())
-                .unwrap_or_else(|| "Standard".to_string());
+            let league = api::resolve_active_league(params.league.as_deref());
             let category = params
                 .category
                 .filter(|s| !s.trim().is_empty())
@@ -441,11 +453,7 @@ impl Poe2Server {
         Parameters(params): Parameters<SearchTradeParams>,
     ) -> Result<CallToolResult, ErrorData> {
         run_blocking_json("search_trade", move || {
-            let league = params
-                .league
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| std::env::var("POE2_LEAGUE").ok())
-                .unwrap_or_else(|| "Standard".to_string());
+            let league = api::resolve_active_league(params.league.as_deref());
             let q = trade::TradeSearchQuery {
                 league,
                 category: params.category,
@@ -480,11 +488,7 @@ impl Poe2Server {
         Parameters(params): Parameters<PriceCheckRareParams>,
     ) -> Result<CallToolResult, ErrorData> {
         run_blocking_json("price_check_rare", move || {
-            let league = params
-                .league
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| std::env::var("POE2_LEAGUE").ok())
-                .unwrap_or_else(|| "Standard".to_string());
+            let league = api::resolve_active_league(params.league.as_deref());
             trade::price_check_rare(&league, params.text.as_deref(), params.limit.unwrap_or(8))
         })
         .await
@@ -499,17 +503,51 @@ impl Poe2Server {
         Parameters(params): Parameters<CompareMetaBuildsParams>,
     ) -> Result<CallToolResult, ErrorData> {
         run_blocking_json("compare_meta_builds", move || {
-            let league = params
-                .league
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| std::env::var("POE2_LEAGUE").ok())
-                .unwrap_or_else(|| "Standard".to_string());
+            let league = api::resolve_active_league(params.league.as_deref());
             let env_dir = std::env::var("POB2_BUILDS_DIR").ok();
             meta::compare_meta_builds(
                 &league,
                 params.ascendancy.as_deref(),
                 params.skill.as_deref(),
                 params.pob_input.as_deref(),
+                env_dir.as_deref(),
+            )
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Analyze a PoE 2 item (from clipboard Ctrl+C or raw text) and produce a step-by-step crafting plan (Quality, Artificer's Orb sockets, Runes/Soul Cores, Essences, Regal, Exalted slams, Omens) annotated with live currency prices.",
+        annotations(read_only_hint = true, open_world_hint = true)
+    )]
+    async fn craft_advisor(
+        &self,
+        Parameters(params): Parameters<CraftAdvisorParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        run_blocking_json("craft_advisor", move || {
+            craft::advise_craft(
+                params.text.as_deref(),
+                params.goal.as_deref(),
+                params.league.as_deref(),
+            )
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Simulate equipping a candidate item (from clipboard Ctrl+C or raw text) on a PoB2 build: projects build-level Total DPS, Life/ES, EHP (with resist cap mitigation), movement speed delta, warnings, and clear_upgrade/sidegrade/downgrade verdict.",
+        annotations(read_only_hint = true, open_world_hint = true)
+    )]
+    async fn simulate_upgrade(
+        &self,
+        Parameters(params): Parameters<SimulateUpgradeParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        run_blocking_json("simulate_upgrade", move || {
+            let env_dir = std::env::var("POB2_BUILDS_DIR").ok();
+            sim::simulate_upgrade(
+                params.text.as_deref(),
+                params.pob_input.as_deref(),
+                params.slot.as_deref(),
                 env_dir.as_deref(),
             )
         })
@@ -583,8 +621,7 @@ impl ServerHandler for Poe2Server {
             .await
             .map_err(|e| ErrorData::internal_error(format!("Worker failed: {}", e), None))?,
             "poe2://economy/currency" => tokio::task::spawn_blocking(|| {
-                let league =
-                    std::env::var("POE2_LEAGUE").unwrap_or_else(|_| "Standard".to_string());
+                let league = api::resolve_active_league(None);
                 let data = api::fetch_poe2_economy(&league, "Currency", None)?;
                 serde_json::to_string_pretty(&data).map_err(|e| e.to_string())
             })
@@ -725,10 +762,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn server_registers_all_fifteen_tools() {
+    fn server_registers_all_seventeen_tools() {
         let server = Poe2Server::new();
         let tools = server.tool_router.list_all();
-        assert_eq!(tools.len(), 15);
+        assert_eq!(tools.len(), 17);
         let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
         for expected in [
             "audit_build",
@@ -746,6 +783,8 @@ mod tests {
             "search_trade",
             "price_check_rare",
             "compare_meta_builds",
+            "craft_advisor",
+            "simulate_upgrade",
         ] {
             assert!(
                 names.contains(&expected),

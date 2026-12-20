@@ -16,7 +16,7 @@ Fast, cross-platform local **Model Context Protocol (MCP)** server written in Ru
 
 ## Features
 
-### 15 MCP Tools
+### 17 MCP Tools
 | Category | Tool | What it does |
 | --- | --- | --- |
 | **PoB 2 Builds** | `decode_pob2` | Decodes `pobb.in/<id>`, raw PoB2 export codes, or the newest local `.xml` build (respecting `activeItemSet`, `activeSpec`, `activeSkillSet`). |
@@ -25,6 +25,8 @@ Fast, cross-platform local **Model Context Protocol (MCP)** server written in Ru
 | **Passive Tree** | `resolve_passive_tree` | Loads and caches local PoB2 `tree.json`, lists allocated Notables/Keystones, and runs multi-source BFS (skipping foreign Ascendancies) to find nearest Jewel Sockets and matching Notables. |
 | **Clipboard & Items** | `parse_item` | Parses English and Russian PoE 2 tooltips (`Ctrl+C`) and PoB XML items: weapon `pDPS`/`eDPS`/`chaosDPS`/`totalDPS`, defenses (`Armour`/`Evasion`/`ES`/`Block`/`Spirit`), and mod totals (`Life`, resists, attributes, movespeed). |
 | | `read_clipboard_item` | Reads the OS clipboard (`arboard`) and optionally compares against an equipped PoB2 slot with DPS/defense/mod deltas and cap-break warnings. |
+| | `simulate_upgrade` | Simulates equipping a candidate item (`Ctrl+C` or text) on your PoB2 build: projects build-level Total DPS, Life/ES, EHP (with resist-cap mitigation), movespeed delta, and `clear_upgrade`/`sidegrade`/`downgrade` verdict. |
+| | `craft_advisor` | Analyzes a copied item base and produces a step-by-step PoE 2 crafting plan (Quality, Artificer's Orb sockets, Runes/Soul Cores, Essences, Regal, Exalted slams, Omens) annotated with live currency prices. |
 | | `price_check_clipboard` | Looks up live `poe.ninja` exchange rates for copied currencies, runes, essences, fragments, and omens (includes RU→EN translation). |
 | **Trade2 & Economy** | `search_trade` | Rate-limited search against `pathofexile.com/api/trade2` by category, DPS, defenses, life, total elemental/chaos resists, movespeed, and max price (Exalted/Divine), returning live listings + clickable trade URL. |
 | | `price_check_rare` | Automatically builds a relaxed (85% roll) Trade2 query from a copied rare item and returns comparable live listings + trade URL. |
@@ -85,7 +87,7 @@ Manual JSON example:
 | `POB2_BUILDS_DIR` | Directory containing Path of Building 2 `.xml` builds |
 | `POB2_TREE_JSON` | Explicit path to PoB2 `tree.json` |
 | `POE2_CLIENT_LOG` | Explicit path to Path of Exile 2 `Client.txt` |
-| `POE2_LEAGUE` | Default league for `poe.ninja` & Trade2 queries (default: `Standard`) |
+| `POE2_LEAGUE` | Override league for `poe.ninja` & Trade2 queries (auto-detected from `poe.ninja` if unset) |
 | `POE2_CHARACTER` | Default character name for `fetch_ggg_character` |
 | `POE_OAUTH_TOKEN` | GGG OAuth 2.1 Bearer token (`scope: account:characters`) |
 | `POE_SESSION_ID` | Optional `POESESSID` cookie for official Trade2 API |
