@@ -68,7 +68,7 @@ fn stdio_mcp_roundtrip_initialize_list_and_call() {
     let tools_resp = read_json(&mut stdout);
     assert_eq!(tools_resp["id"], 2);
     let tools = tools_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 21);
+    assert_eq!(tools.len(), 23);
 
     // 4. resources/list
     send_json(

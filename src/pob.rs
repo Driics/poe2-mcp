@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 const MAX_DECOMPRESSED_XML_BYTES: u64 = 16 * 1024 * 1024;
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Clone)]
 pub struct PobBuildSummary {
     pub source: String,
     pub class_name: String,
@@ -23,21 +23,21 @@ pub struct PobBuildSummary {
     pub passive_nodes: Vec<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Clone)]
 pub struct PobSkillGroup {
     pub slot: String,
     pub enabled: bool,
     pub gems: Vec<PobGem>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Clone)]
 pub struct PobGem {
     pub name: String,
     pub level: String,
     pub enabled: bool,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Clone)]
 pub struct PobEquippedItem {
     pub slot: String,
     pub lines: Vec<String>,

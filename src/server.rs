@@ -1,6 +1,6 @@
 use crate::{
-    api, audit, clipboard, craft, dashboard, history, item, log, meta, pob, sim, trade, tree,
-    waystone,
+    api, audit, campaign, clipboard, craft, dashboard, history, item, log, meta, pob, sim, trade,
+    tree, waystone,
 };
 use rmcp::{
     ErrorData, RoleServer, ServerHandler,
@@ -229,6 +229,22 @@ pub struct ExportDashboardParams {
     pub pob_input: Option<String>,
     /// Optional output .html file path (defaults to local app data poe2-mcp/dashboard.html).
     pub output_path: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ValidateCraftPlanParams {
+    /// Ordered list of crafting steps to validate against PoE 2 rules (e.g. ["Use Essence", "Exalt", "Omen of Whittling"]).
+    pub steps: Vec<String>,
+    /// Optional raw item text (Ctrl+C or Ctrl+Alt+C) to validate steps against the item's rarity, corruption, and prefix/suffix slots.
+    pub item_text: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CampaignBonusesParams {
+    /// Optional act number filter (1, 2, or 3). Omit to list all permanent campaign bonuses.
+    pub act: Option<u8>,
+    /// Optional explicit path to Client.txt to check which bonus zones were visited.
+    pub log_path: Option<String>,
 }
 
 #[derive(Clone)]
@@ -667,6 +683,37 @@ impl Poe2Server {
         })
         .await
     }
+
+    #[tool(
+        description = "Validate a proposed Path of Exile 2 crafting plan against real PoE 2 rules: blocks PoE 1 hallucinations (Alteration, Scouring, Crafting Bench, Metacrafting, Harvest, Fossils) and checks item state (Corrupted, Rarity, full Prefixes/Suffixes, Omen of Whittling warnings).",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn validate_craft_plan(
+        &self,
+        Parameters(params): Parameters<ValidateCraftPlanParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        run_blocking_json("validate_craft_plan", move || {
+            craft::validate_craft_plan(&params.steps, params.item_text.as_deref())
+        })
+        .await
+    }
+
+    #[tool(
+        description = "List all permanent Path of Exile 2 campaign bonuses (Passive Skill Points, Spirit, Maximum Life, permanent Resistances, Venom Draught) by Act and cross-reference which zones were visited in local Client.txt.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn campaign_bonuses(
+        &self,
+        Parameters(params): Parameters<CampaignBonusesParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        run_blocking_json("campaign_bonuses", move || {
+            Ok(campaign::check_campaign_bonuses(
+                params.act,
+                params.log_path.as_deref(),
+            ))
+        })
+        .await
+    }
 }
 
 #[tool_handler(router = self.tool_router)]
@@ -913,10 +960,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn server_registers_all_twenty_one_tools() {
+    fn server_registers_all_twenty_three_tools() {
         let server = Poe2Server::new();
         let tools = server.tool_router.list_all();
-        assert_eq!(tools.len(), 21);
+        assert_eq!(tools.len(), 23);
         let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
         for expected in [
             "audit_build",
@@ -940,6 +987,8 @@ mod tests {
             "record_snapshot",
             "get_progress_history",
             "export_dashboard",
+            "validate_craft_plan",
+            "campaign_bonuses",
         ] {
             assert!(
                 names.contains(&expected),

@@ -1,5 +1,6 @@
 mod api;
 mod audit;
+mod campaign;
 mod clipboard;
 mod craft;
 mod dashboard;

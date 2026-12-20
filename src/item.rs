@@ -12,8 +12,34 @@ pub struct ParsedItem {
     pub defenses: Option<ItemDefenses>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mod_summary: Option<ItemModSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub advanced_mods: Option<AdvancedModInfo>,
     pub sockets: Option<String>,
     pub mods: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Clone, Default)]
+pub struct AdvancedModInfo {
+    pub prefixes: usize,
+    pub suffixes: usize,
+    pub open_prefixes: usize,
+    pub open_suffixes: usize,
+    pub fractured_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub avg_roll_perfection_pct: Option<f64>,
+    pub modifiers: Vec<DetailedMod>,
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct DetailedMod {
+    pub kind: String, // "prefix" | "suffix" | "implicit" | "rune"
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tier: Option<u32>,
+    pub is_fractured: bool,
+    pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub roll_perfection_pct: Option<f64>,
 }
 
 #[derive(Debug, Serialize, Default, Clone, PartialEq, Eq)]
@@ -214,6 +240,16 @@ impl ParseAccum {
             Some(summary)
         };
 
+        let advanced_mods = parse_advanced_mods(&self.mods, self.rarity.as_deref());
+        let clean_mods: Vec<String> = if advanced_mods.is_some() {
+            self.mods
+                .into_iter()
+                .filter(|l| !is_advanced_mod_header(l))
+                .collect()
+        } else {
+            self.mods
+        };
+
         ParsedItem {
             item_class: self.item_class,
             rarity: self.rarity,
@@ -224,8 +260,9 @@ impl ParseAccum {
             weapon_dps,
             defenses,
             mod_summary,
+            advanced_mods,
             sockets: self.sockets,
-            mods: self.mods,
+            mods: clean_mods,
         }
     }
 }
@@ -551,6 +588,174 @@ fn parse_first_i32(s: &str) -> Option<i32> {
     None
 }
 
+fn is_advanced_mod_header(line: &str) -> bool {
+    let t = line.trim();
+    t.starts_with("{ Prefix Modifier")
+        || t.starts_with("{ Suffix Modifier")
+        || t.starts_with("{ Implicit Modifier")
+        || t.starts_with("{ Rune Modifier")
+        || t.starts_with("{ Префикс")
+        || t.starts_with("{ Суффикс")
+        || t.starts_with("{ Собственное свойство")
+}
+
+fn parse_advanced_mods(mods: &[String], rarity: Option<&str>) -> Option<AdvancedModInfo> {
+    if !mods.iter().any(|l| is_advanced_mod_header(l)) {
+        return None;
+    }
+
+    let mut modifiers: Vec<DetailedMod> = Vec::new();
+    let mut prefixes = 0usize;
+    let mut suffixes = 0usize;
+    let mut fractured_count = 0usize;
+    let mut current: Option<DetailedMod> = None;
+
+    for raw in mods {
+        let line = raw.trim();
+        if is_advanced_mod_header(line) {
+            if let Some(prev) = current.take() {
+                modifiers.push(prev);
+            }
+            let kind = if line.contains("Prefix") || line.contains("Префикс") {
+                prefixes += 1;
+                "prefix"
+            } else if line.contains("Suffix") || line.contains("Суффикс") {
+                suffixes += 1;
+                "suffix"
+            } else if line.contains("Rune") {
+                "rune"
+            } else {
+                "implicit"
+            };
+            let is_fractured = line.to_lowercase().contains("fractured")
+                || line.to_lowercase().contains("расколот");
+            if is_fractured {
+                fractured_count += 1;
+            }
+            let name = extract_quoted_name(line).unwrap_or_default();
+            let tier = extract_tier(line);
+            current = Some(DetailedMod {
+                kind: kind.to_string(),
+                name,
+                tier,
+                is_fractured,
+                text: String::new(),
+                roll_perfection_pct: None,
+            });
+        } else if let Some(ref mut cur) = current {
+            if (line.to_lowercase().contains("(fractured)")
+                || line.to_lowercase().contains("(расколот)"))
+                && !cur.is_fractured
+            {
+                cur.is_fractured = true;
+                fractured_count += 1;
+            }
+            if !cur.text.is_empty() {
+                cur.text.push_str(" / ");
+            }
+            cur.text.push_str(line);
+            if let Some(perf) = compute_line_roll_perfection(line) {
+                cur.roll_perfection_pct = Some(match cur.roll_perfection_pct {
+                    Some(prev) => round1((prev + perf) / 2.0),
+                    None => perf,
+                });
+            }
+        }
+    }
+    if let Some(last) = current.take() {
+        modifiers.push(last);
+    }
+
+    let rar = rarity.unwrap_or("").to_lowercase();
+    let max_per_side: usize = if rar.contains("magic") || rar.contains("волшебн") {
+        1
+    } else if rar.contains("rare") || rar.contains("редк") {
+        3
+    } else {
+        0
+    };
+
+    let perfs: Vec<f64> = modifiers
+        .iter()
+        .filter_map(|m| m.roll_perfection_pct)
+        .collect();
+    let avg_roll_perfection_pct = if perfs.is_empty() {
+        None
+    } else {
+        Some(round1(perfs.iter().sum::<f64>() / (perfs.len() as f64)))
+    };
+
+    Some(AdvancedModInfo {
+        prefixes,
+        suffixes,
+        open_prefixes: max_per_side.saturating_sub(prefixes),
+        open_suffixes: max_per_side.saturating_sub(suffixes),
+        fractured_count,
+        avg_roll_perfection_pct,
+        modifiers,
+    })
+}
+
+fn extract_quoted_name(line: &str) -> Option<String> {
+    let start = line.find('"')? + 1;
+    let end = line[start..].find('"')?;
+    Some(line[start..start + end].to_string())
+}
+
+fn extract_tier(line: &str) -> Option<u32> {
+    for marker in ["Tier:", "Уровень:"] {
+        if let Some(idx) = line.find(marker) {
+            return parse_first_u32(&line[idx + marker.len()..]);
+        }
+    }
+    None
+}
+
+/// Computes roll perfection (0.0..=100.0) for PoE 2 Ctrl+Alt+C ranges like `+78(70-79) to maximum Life`.
+fn compute_line_roll_perfection(line: &str) -> Option<f64> {
+    let bytes = line.as_bytes();
+    let mut scores = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'('
+            && let Some(close_rel) = line[i + 1..].find(')')
+        {
+            let inside = &line[i + 1..i + 1 + close_rel];
+            if let Some(dash) = inside.find('-') {
+                let lo = inside[..dash].trim().parse::<f64>().ok();
+                let hi = inside[dash + 1..].trim().parse::<f64>().ok();
+                if let (Some(min_v), Some(max_v)) = (lo, hi)
+                    && max_v > min_v
+                {
+                    // Extract numeric value immediately preceding '('
+                    let prefix = line[..i].trim_end();
+                    let num_str: String = prefix
+                        .chars()
+                        .rev()
+                        .take_while(|c| c.is_ascii_digit() || *c == '.')
+                        .collect::<String>()
+                        .chars()
+                        .rev()
+                        .collect();
+                    if let Ok(val) = num_str.parse::<f64>() {
+                        let pct = ((val - min_v) / (max_v - min_v) * 100.0).clamp(0.0, 100.0);
+                        scores.push(pct);
+                    }
+                }
+            }
+            i += close_rel + 2;
+            continue;
+        }
+        i += 1;
+    }
+
+    if scores.is_empty() {
+        None
+    } else {
+        Some(round1(scores.iter().sum::<f64>() / (scores.len() as f64)))
+    }
+}
+
 fn round1(v: f64) -> f64 {
     (v * 10.0).round() / 10.0
 }
@@ -691,5 +896,39 @@ Item Level: 80
         let ru_def = ru_item.defenses.expect("ru defenses parsed");
         assert_eq!(ru_def.armour, Some(310));
         assert_eq!(ru_def.block_chance, Some(28));
+    }
+
+    #[test]
+    fn parse_ctrl_alt_c_advanced_mods_and_roll_perfection() {
+        let raw = "\
+Item Class: Boots
+Rarity: Rare
+Storm Stride
+Expert Lizardscale Boots
+--------
+Evasion Rating: 240
+--------
+Item Level: 81
+--------
+{ Prefix Modifier \"Vigorous\" (Tier: 1) — Life }
++79(70-79) to maximum Life
+{ Prefix Modifier \"Cheetah's\" (Tier: 1) — Speed }
+30(30-35)% increased Movement Speed
+{ Suffix Modifier \"of the Furnace\" (Tier: 2) — Elemental, Fire, Resistance }
++40(36-40)% to Fire Resistance (fractured)
+";
+        let item = parse_poe2_item(raw);
+        let adv = item.advanced_mods.expect("advanced mods parsed");
+        assert_eq!(adv.prefixes, 2);
+        assert_eq!(adv.suffixes, 1);
+        assert_eq!(adv.open_prefixes, 1);
+        assert_eq!(adv.open_suffixes, 2);
+        assert_eq!(adv.fractured_count, 1);
+        assert_eq!(adv.modifiers[0].tier, Some(1));
+        assert_eq!(adv.modifiers[0].roll_perfection_pct, Some(100.0));
+        assert_eq!(adv.modifiers[1].roll_perfection_pct, Some(0.0));
+        assert_eq!(adv.avg_roll_perfection_pct, Some(66.7));
+        // Header lines must not pollute clean mods
+        assert_eq!(item.mods.len(), 3);
     }
 }

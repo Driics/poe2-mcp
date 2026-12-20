@@ -22,19 +22,7 @@ pub fn export_dashboard(
         "Lv {} {} ({})",
         build.level, build.class_name, build.ascendancy
     );
-    let audit = audit_build_summary(PobBuildSummary {
-        source: build.source.clone(),
-        class_name: build.class_name.clone(),
-        ascendancy: build.ascendancy.clone(),
-        level: build.level.clone(),
-        stats: build.stats.clone(),
-        skills: Vec::new(),
-        equipped_items: Vec::new(),
-        passive_nodes_count: build.passive_nodes_count,
-        passive_nodes: build.passive_nodes.clone(),
-    });
-    // Re-run full audit on decoded build
-    let full_audit = crate::audit::audit_build(pob_input, builds_dir_env).unwrap_or(audit);
+    let full_audit = audit_build_summary(build.clone());
     let history = get_progress_history(15, None).ok();
 
     let html = render_dashboard_html(&build, &full_audit, history.as_ref());

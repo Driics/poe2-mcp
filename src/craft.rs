@@ -27,7 +27,30 @@ pub struct CraftItemSummary {
     pub sockets_count: usize,
     pub mod_count: usize,
     pub estimated_open_affixes: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub open_prefixes: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub open_suffixes: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub avg_roll_perfection_pct: Option<f64>,
     pub is_corrupted: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CraftValidationReport {
+    pub is_valid: bool,
+    pub blocked_count: usize,
+    pub warning_count: usize,
+    pub issues: Vec<CraftValidationIssue>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CraftValidationIssue {
+    pub step_index: usize,
+    pub step_text: String,
+    pub severity: &'static str, // "blocked" | "warning"
+    pub rule: &'static str,
+    pub message: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -98,15 +121,22 @@ pub(crate) fn build_craft_advice(
         .unwrap_or(0);
 
     let mod_count = parsed.mods.len();
-    let estimated_open_affixes = if is_rare {
-        6usize.saturating_sub(mod_count)
-    } else if is_magic {
-        2usize.saturating_sub(mod_count)
-    } else if is_normal {
-        6
-    } else {
-        0
-    };
+    let (open_prefixes, open_suffixes, estimated_open_affixes) =
+        if let Some(ref adv) = parsed.advanced_mods {
+            (
+                Some(adv.open_prefixes),
+                Some(adv.open_suffixes),
+                adv.open_prefixes + adv.open_suffixes,
+            )
+        } else if is_rare {
+            (None, None, 6usize.saturating_sub(mod_count))
+        } else if is_magic {
+            (None, None, 2usize.saturating_sub(mod_count))
+        } else if is_normal {
+            (None, None, 6)
+        } else {
+            (None, None, 0)
+        };
 
     let ilvl = parsed.item_level;
     let is_weapon = parsed.weapon_dps.is_some();
@@ -246,17 +276,45 @@ pub(crate) fn build_craft_advice(
             );
         } else if is_rare {
             if estimated_open_affixes > 0 {
-                add_step(
-                    &format!("Fill open affix slot(s) (~{} open)", estimated_open_affixes),
-                    "Exalted Orb (optionally + Omen of Sinistral/Dextral Exaltation)",
-                    "Slamming Exalted Orbs is the core PoE 2 crafting step; pair with Sinistral (prefix) or Dextral (suffix) Omen if targeting a specific side.",
-                    "low",
-                );
+                match (open_prefixes, open_suffixes) {
+                    (Some(op), Some(0)) if op > 0 => {
+                        add_step(
+                            &format!("Slam guaranteed Prefix ({} open, Suffixes full)", op),
+                            "Exalted Orb (no Sinistral Omen needed)",
+                            "All 3 Suffixes are full, so an Exalted Orb is guaranteed to roll a Prefix.",
+                            "low",
+                        );
+                    }
+                    (Some(0), Some(os)) if os > 0 => {
+                        add_step(
+                            &format!("Slam guaranteed Suffix ({} open, Prefixes full)", os),
+                            "Exalted Orb (no Dextral Omen needed)",
+                            "All 3 Prefixes are full, so an Exalted Orb is guaranteed to roll a Suffix.",
+                            "low",
+                        );
+                    }
+                    (Some(op), Some(os)) => {
+                        add_step(
+                            &format!("Fill open affixes ({} open Prefix, {} open Suffix)", op, os),
+                            "Exalted Orb (+ Omen of Sinistral/Dextral Exaltation to target side)",
+                            "Exact affix slots parsed from Ctrl+Alt+C. Pair Exalted Orb with Sinistral (prefix) or Dextral (suffix) Omen if targeting one side.",
+                            "low",
+                        );
+                    }
+                    _ => {
+                        add_step(
+                            &format!("Fill open affix slot(s) (~{} open)", estimated_open_affixes),
+                            "Exalted Orb (optionally + Omen of Sinistral/Dextral Exaltation)",
+                            "Slamming Exalted Orbs is the core PoE 2 crafting step; copy with Ctrl+Alt+C for exact prefix/suffix counts.",
+                            "low",
+                        );
+                    }
+                }
             } else {
                 add_step(
                     "Targeted mod swap (only for high-value bases)",
                     "Omen of Whittling + Chaos Orb",
-                    "All 6 affix slots appear full. Omen of Whittling removes the lowest-level mod deterministically before rolling a new one.",
+                    "All 6 affix slots appear full. Omen of Whittling removes the lowest-required-level mod before rolling a new one (verify which mod has the lowest level requirement first!).",
                     "medium",
                 );
             }
@@ -284,6 +342,12 @@ pub(crate) fn build_craft_advice(
             sockets_count,
             mod_count,
             estimated_open_affixes,
+            open_prefixes,
+            open_suffixes,
+            avg_roll_perfection_pct: parsed
+                .advanced_mods
+                .as_ref()
+                .and_then(|a| a.avg_roll_perfection_pct),
             is_corrupted,
         },
         steps,
@@ -400,6 +464,202 @@ fn extract_craft_currency_prices(econ: &Value) -> BTreeMap<String, Value> {
     out
 }
 
+pub fn validate_craft_plan(
+    steps: &[String],
+    explicit_item_text: Option<&str>,
+) -> Result<CraftValidationReport, String> {
+    if steps.is_empty() {
+        return Err("Provide at least one crafting step in `steps`.".into());
+    }
+    let parsed_item = explicit_item_text
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|t| (parse_poe2_item(t), t.to_lowercase()));
+
+    Ok(run_craft_validation(steps, parsed_item.as_ref()))
+}
+
+pub(crate) fn run_craft_validation(
+    steps: &[String],
+    item: Option<&(ParsedItem, String)>,
+) -> CraftValidationReport {
+    let mut issues = Vec::new();
+
+    let is_corrupted = item.is_some_and(|(_, raw)| {
+        raw.contains("\ncorrupted") || raw.ends_with("corrupted") || raw.contains("осквернено")
+    });
+    let rarity = item
+        .and_then(|(p, _)| p.rarity.as_deref())
+        .unwrap_or("")
+        .to_lowercase();
+    let is_rare = rarity.contains("rare") || rarity.contains("редк");
+    let is_normal = rarity.contains("normal") || rarity.contains("обычн");
+    let adv = item.and_then(|(p, _)| p.advanced_mods.as_ref());
+
+    const POE1_HALLUCINATIONS: &[(&str, &str)] = &[
+        (
+            "alteration",
+            "Orb of Alteration does NOT exist in Path of Exile 2.",
+        ),
+        (
+            "alt-spam",
+            "Alt-spamming is a PoE 1 mechanic and does not exist in PoE 2.",
+        ),
+        (
+            "scouring",
+            "Orb of Scouring does NOT exist in Path of Exile 2 (items cannot be scoured back to Normal).",
+        ),
+        (
+            "crafting bench",
+            "The PoE 1 Crafting Bench does NOT exist in PoE 2 (use Runes / Soul Cores in sockets instead).",
+        ),
+        (
+            "bench craft",
+            "The PoE 1 Crafting Bench does NOT exist in PoE 2.",
+        ),
+        (
+            "prefixes cannot be changed",
+            "PoE 1 Metacrafting ('Prefixes Cannot Be Changed') does NOT exist in PoE 2; use Omens instead.",
+        ),
+        (
+            "suffixes cannot be changed",
+            "PoE 1 Metacrafting ('Suffixes Cannot Be Changed') does NOT exist in PoE 2; use Omens instead.",
+        ),
+        (
+            "harvest",
+            "Harvest bench reforging is a PoE 1 mechanic and does not exist in PoE 2.",
+        ),
+        ("fossil", "Delve Fossils/Resonators do not exist in PoE 2."),
+        (
+            "aisling",
+            "Aisling / Veiled Orb crafting is a PoE 1 mechanic.",
+        ),
+        ("veiled orb", "Veiled Orb is a PoE 1 mechanic."),
+        (
+            "orb of fusing",
+            "Orb of Fusing does not exist in PoE 2 (skill sockets are on Gems, item sockets use Artificer's Orb).",
+        ),
+        ("chromatic orb", "Chromatic Orb does not exist in PoE 2."),
+    ];
+
+    for (idx, step) in steps.iter().enumerate() {
+        let low = step.to_lowercase();
+        let step_num = idx + 1;
+
+        for &(needle, msg) in POE1_HALLUCINATIONS {
+            if low.contains(needle) {
+                issues.push(CraftValidationIssue {
+                    step_index: step_num,
+                    step_text: step.clone(),
+                    severity: "blocked",
+                    rule: "poe1_mechanic_not_in_poe2",
+                    message: msg.to_string(),
+                });
+            }
+        }
+
+        if is_corrupted && !low.contains("rune") && !low.contains("soul core") {
+            issues.push(CraftValidationIssue {
+                step_index: step_num,
+                step_text: step.clone(),
+                severity: "blocked",
+                rule: "corrupted_item",
+                message: "Item is Corrupted — currency cannot modify it (only socketed runes can be replaced in PoE 2).".into(),
+            });
+        }
+
+        if is_rare && (low.contains("transmut") || low.contains("augment")) {
+            issues.push(CraftValidationIssue {
+                step_index: step_num,
+                step_text: step.clone(),
+                severity: "blocked",
+                rule: "wrong_rarity_for_orb",
+                message: "Transmutation/Augmentation Orbs only work on Normal/Magic items, not Rare items.".into(),
+            });
+        }
+
+        if is_rare && low.contains("essence") && !low.contains("greater") {
+            issues.push(CraftValidationIssue {
+                step_index: step_num,
+                step_text: step.clone(),
+                severity: "blocked",
+                rule: "essence_on_rare",
+                message: "In PoE 2, regular Essences only upgrade Normal -> Magic (and Greater Essences upgrade Magic -> Rare); they cannot reroll a Rare item.".into(),
+            });
+        }
+
+        if (is_normal || is_rare) && low.contains("regal") {
+            issues.push(CraftValidationIssue {
+                step_index: step_num,
+                step_text: step.clone(),
+                severity: "blocked",
+                rule: "regal_wrong_rarity",
+                message: "Regal Orb only upgrades Magic -> Rare items.".into(),
+            });
+        }
+
+        if let Some(a) = adv {
+            if low.contains("exalt") && a.open_prefixes == 0 && a.open_suffixes == 0 {
+                issues.push(CraftValidationIssue {
+                    step_index: step_num,
+                    step_text: step.clone(),
+                    severity: "blocked",
+                    rule: "no_open_affixes",
+                    message: "Item already has 3/3 Prefixes and 3/3 Suffixes — cannot Exalt without removing a mod first.".into(),
+                });
+            }
+            if low.contains("sinistral exalt") && a.open_prefixes == 0 {
+                issues.push(CraftValidationIssue {
+                    step_index: step_num,
+                    step_text: step.clone(),
+                    severity: "blocked",
+                    rule: "prefixes_full",
+                    message: "Prefixes are already full (3/3) — Omen of Sinistral Exaltation cannot add a Prefix.".into(),
+                });
+            }
+            if low.contains("dextral exalt") && a.open_suffixes == 0 {
+                issues.push(CraftValidationIssue {
+                    step_index: step_num,
+                    step_text: step.clone(),
+                    severity: "blocked",
+                    rule: "suffixes_full",
+                    message: "Suffixes are already full (3/3) — Omen of Dextral Exaltation cannot add a Suffix.".into(),
+                });
+            }
+        }
+
+        if low.contains("whittling") {
+            issues.push(CraftValidationIssue {
+                step_index: step_num,
+                step_text: step.clone(),
+                severity: "warning",
+                rule: "whittling_level_check",
+                message: "Omen of Whittling targets the modifier with the LOWEST required item level — double-check in-game highlight before clicking Chaos Orb.".into(),
+            });
+        }
+
+        if low.contains("vaal") {
+            issues.push(CraftValidationIssue {
+                step_index: step_num,
+                step_text: step.clone(),
+                severity: "warning",
+                rule: "vaal_irreversible",
+                message: "Vaal Orb permanently corrupts the item and can brick key modifiers — only use as a final step if replaceable.".into(),
+            });
+        }
+    }
+
+    let blocked_count = issues.iter().filter(|i| i.severity == "blocked").count();
+    let warning_count = issues.iter().filter(|i| i.severity == "warning").count();
+
+    CraftValidationReport {
+        is_valid: blocked_count == 0,
+        blocked_count,
+        warning_count,
+        issues,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -458,5 +718,46 @@ Corrupted
         let report = build_craft_advice(&parsed, raw, "auto", "Standard");
         assert_eq!(report.verdict, "already_finished");
         assert!(report.item_summary.is_corrupted);
+    }
+
+    #[test]
+    fn validate_craft_plan_blocks_poe1_hallucinations_and_full_prefixes() {
+        let item_raw = "\
+Item Class: Boots
+Rarity: Rare
+Wind Stride
+--------
+{ Prefix Modifier \"A\" (Tier: 1) }
++75 to maximum Life
+{ Prefix Modifier \"B\" (Tier: 1) }
+30% increased Movement Speed
+{ Prefix Modifier \"C\" (Tier: 1) }
++40 to Evasion Rating
+{ Suffix Modifier \"D\" (Tier: 1) }
++40% to Fire Resistance
+";
+        let steps = vec![
+            "Alt-spam until T1 Life".into(),
+            "Craft Prefixes Cannot Be Changed on Crafting Bench".into(),
+            "Use Omen of Sinistral Exaltation + Exalted Orb".into(),
+            "Use Omen of Whittling + Chaos Orb".into(),
+        ];
+        let report = validate_craft_plan(&steps, Some(item_raw)).unwrap();
+        assert!(!report.is_valid);
+        assert!(report.blocked_count >= 3);
+        assert!(report.warning_count >= 1);
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|i| i.rule == "poe1_mechanic_not_in_poe2")
+        );
+        assert!(report.issues.iter().any(|i| i.rule == "prefixes_full"));
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|i| i.rule == "whittling_level_check")
+        );
     }
 }

@@ -16,7 +16,7 @@ Fast, cross-platform local **Model Context Protocol (MCP)** server written in Ru
 
 ## Features
 
-### 21 MCP Tools
+### 23 MCP Tools
 | Category | Tool | What it does |
 | --- | --- | --- |
 | **PoB 2 Builds** | `decode_pob2` | Decodes `pobb.in/<id>`, raw PoB2 export codes, or the newest local `.xml` build (respecting `activeItemSet`, `activeSpec`, `activeSkillSet`). |
@@ -26,7 +26,8 @@ Fast, cross-platform local **Model Context Protocol (MCP)** server written in Ru
 | **Clipboard & Items** | `parse_item` | Parses English and Russian PoE 2 tooltips (`Ctrl+C`) and PoB XML items: weapon `pDPS`/`eDPS`/`chaosDPS`/`totalDPS`, defenses (`Armour`/`Evasion`/`ES`/`Block`/`Spirit`), and mod totals (`Life`, resists, attributes, movespeed). |
 | | `read_clipboard_item` | Reads the OS clipboard (`arboard`) and optionally compares against an equipped PoB2 slot with DPS/defense/mod deltas and cap-break warnings. |
 | | `simulate_upgrade` | Simulates equipping a candidate item (`Ctrl+C` or text) on your PoB2 build: projects build-level Total DPS, Life/ES, EHP (with resist-cap mitigation), movespeed delta, and `clear_upgrade`/`sidegrade`/`downgrade` verdict. |
-| | `craft_advisor` | Analyzes a copied item base and produces a step-by-step PoE 2 crafting plan (Quality, Artificer's Orb sockets, Runes/Soul Cores, Essences, Regal, Exalted slams, Omens) annotated with live currency prices. |
+| | `craft_advisor` | Analyzes a copied item base (`Ctrl+C` or `Ctrl+Alt+C` for exact prefix/suffix slots & roll perfection) and builds a step-by-step PoE 2 crafting plan annotated with live currency prices. |
+| | `validate_craft_plan` | Deterministic PoE 2 anti-hallucination craft validator: blocks PoE 1 mechanics (Alt-spam, Scouring, Crafting Bench, Metacrafting, Harvest, Fossils) and checks Corrupted/Rarity/full-affix/Omen constraints. |
 | | `price_check_clipboard` | Looks up live `poe.ninja` exchange rates for copied currencies, runes, essences, fragments, and omens (includes RU→EN translation). |
 | **Trade2 & Economy** | `search_trade` | Rate-limited search against `pathofexile.com/api/trade2` by category, DPS, defenses, life, total elemental/chaos resists, movespeed, and max price (Exalted/Divine), returning live listings + clickable trade URL. |
 | | `price_check_rare` | Automatically builds a relaxed (85% roll) Trade2 query from a copied rare item and returns comparable live listings + trade URL. |
@@ -35,7 +36,8 @@ Fast, cross-platform local **Model Context Protocol (MCP)** server written in Ru
 | **Client.txt & Live** | `read_client_log` | Reads the tail of local `Client.txt` for current zone, recent level-ups, deaths, and trade whispers. |
 | | `session_stats` | Summarizes the latest play session: unique zones, deaths grouped by zone, level-ups, and whispers. |
 | | `farming_stats` | Live farming metrics: session duration, combat zones/maps per hour, avg zone time, hideout time %, and per-run deaths. |
-| | `audit_waystone` | Audits a copied Waystone/Map (`Ctrl+C`, EN/RU) for lethal mods & combos (`-max res`, penetration, Elemental Weakness vs overcap, crit+extra damage, less recovery) and juice stats. |
+| | `audit_waystone` | Audits a copied Waystone/Map (`Ctrl+C`, EN/RU) for lethal mods & combos, build-specific DPS bricks, and `juice_score` / `risk_reward`. |
+| | `campaign_bonuses` | Checklist of all permanent PoE 2 campaign rewards (Passive Skill Points, Spirit, Life, Resistances, Venom Draught) cross-referenced with visited zones in `Client.txt`. |
 | | `fetch_ggg_character` | Fetches live character data from GGG's official OAuth 2.1 API (`POE_OAUTH_TOKEN`). |
 | **History & UI** | `record_snapshot` | Saves timestamped PoB2 build stats and/or `Client.txt` farming sessions into local SQLite (`history.db`) with delta vs previous snapshot. |
 | | `get_progress_history` | Returns historical build snapshots, DPS/Life/ES/EHP trends, and aggregate farming totals from SQLite. |
