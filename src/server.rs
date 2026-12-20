@@ -857,6 +857,20 @@ impl Poe2Server {
     }
 }
 
+fn passive_tree_ui_meta() -> MetaObject {
+    let mut ui_meta = serde_json::Map::new();
+    ui_meta.insert(
+        "ui".into(),
+        serde_json::json!({
+            "prefersBorder": false,
+            "csp": {
+                "resourceDomains": ["https://cdn.poe2db.tw"]
+            }
+        }),
+    );
+    MetaObject(ui_meta)
+}
+
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for Poe2Server {
     fn get_info(&self) -> ServerConfig {
@@ -907,17 +921,7 @@ impl ServerHandler for Poe2Server {
                 .into(),
         );
         tree_app_res.mime_type = Some("text/html;profile=mcp-app".into());
-        let mut ui_meta = serde_json::Map::new();
-        ui_meta.insert(
-            "ui".into(),
-            serde_json::json!({
-                "prefersBorder": false,
-                "csp": {
-                    "resourceDomains": ["https://cdn.poe2db.tw"]
-                }
-            }),
-        );
-        tree_app_res.meta = Some(MetaObject(ui_meta));
+        tree_app_res.meta = Some(passive_tree_ui_meta());
 
         Ok(ListResourcesResult::with_all_items(vec![
             build_res,
@@ -942,7 +946,7 @@ impl ServerHandler for Poe2Server {
                     uri,
                     mime_type: Some("text/html;profile=mcp-app".into()),
                     text: dashboard::PASSIVE_TREE_APP_HTML.to_string(),
-                    meta: None,
+                    meta: Some(passive_tree_ui_meta()),
                 }])
                 .into(),
             );

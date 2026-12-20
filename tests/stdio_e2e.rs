@@ -98,6 +98,10 @@ fn stdio_mcp_roundtrip_initialize_list_and_call() {
     assert_eq!(ui_resp["id"], 30);
     let ui_content = &ui_resp["result"]["contents"][0];
     assert_eq!(ui_content["mimeType"], "text/html;profile=mcp-app");
+    assert_eq!(
+        ui_content["_meta"]["ui"]["csp"]["resourceDomains"][0],
+        "https://cdn.poe2db.tw"
+    );
     assert!(
         ui_content["text"]
             .as_str()

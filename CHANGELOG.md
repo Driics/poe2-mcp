@@ -2,6 +2,11 @@
 
 All notable changes to `poe2-mcp` are documented in this file.
 
+## [1.2.2] - 2026-12-20
+
+### Fixed
+- **MCP App CSP on `resources/read` (`src/server.rs`)**: attached `_meta.ui.csp.resourceDomains: ["https://cdn.poe2db.tw"]` directly to the `resources/read` response for `ui://poe2/passive-tree.html` so real PoE 2 passive `.webp` icons load inside sandboxed MCP App iframes.
+
 ## [1.2.1] - 2026-12-20
 
 ### Improved
