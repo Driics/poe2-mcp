@@ -2,8 +2,13 @@
 name = "poe2-mcp"
 version = "0.4.0"
 edition = "2024"
-description = "Fast local Rust MCP server for Path of Exile 2 (PoB2 decoder, pobb.in, Client.txt, item parser, economy & GGG OAuth API)"
+description = "Fast local Rust MCP server for Path of Exile 2 (PoB2 decoder, pobb.in, Trade2 API, Client.txt farming stats, item parser, economy & GGG OAuth API)"
 license = "MIT"
+repository = "https://github.com/Driics/poe2-mcp"
+homepage = "https://github.com/Driics/poe2-mcp"
+readme = "README.md"
+keywords = ["poe2", "path-of-exile-2", "mcp", "pob", "gaming"]
+categories = ["command-line-utilities", "games"]
 
 [dependencies]
 arboard = "3"
