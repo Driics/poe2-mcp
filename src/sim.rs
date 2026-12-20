@@ -92,30 +92,92 @@ pub(crate) fn simulate_upgrade_on_build(
 
     let mut notes = Vec::new();
 
-    // 1. Projected Total DPS (for weapons)
+    // 1. Projected Total DPS (weapon DPS + base crit + +Levels to Skills + non-weapon speed/crit)
     let base_dps = stat_f64(build, "CombinedDPS").or_else(|| stat_f64(build, "TotalDPS"));
-    let dps_projection = match (&candidate.weapon_dps, &eq_parsed.weapon_dps, base_dps) {
-        (Some(new_w), Some(old_w), Some(cur_dps)) if old_w.total_dps > 0.0 && cur_dps > 0.0 => {
+    let dps_projection = base_dps.filter(|&d| d > 0.0).and_then(|cur_dps| {
+        let mut multiplier = 1.0_f64;
+        let mut changed = false;
+
+        if let (Some(new_w), Some(old_w)) = (&candidate.weapon_dps, &eq_parsed.weapon_dps)
+            && old_w.total_dps > 0.0
+        {
             let ratio = new_w.total_dps / old_w.total_dps;
-            let after = cur_dps * ratio;
+            multiplier *= ratio;
+            changed = true;
             notes.push(format!(
-                "Weapon DPS ratio {:.2}x ({:.1} -> {:.1} local weapon DPS) applied to PoB TotalDPS.",
+                "Weapon DPS ratio {:.2}x ({:.1} -> {:.1} local weapon DPS).",
                 ratio, old_w.total_dps, new_w.total_dps
             ));
-            Some(make_proj(cur_dps, after))
-        }
-        _ => None,
-    };
 
-    // 2. Projected Life & ES (with conservative passive-tree scaling estimate)
+            if let (Some(new_c), Some(old_c)) = (new_w.crit_chance, old_w.crit_chance)
+                && old_c > 0.0
+                && (new_c - old_c).abs() >= 0.1
+            {
+                let cur_crit_pct = stat_f64(build, "CritChance").unwrap_or(15.0) / 100.0;
+                let crit_mult = stat_f64(build, "CritMultiplier").unwrap_or(2.0);
+                let bonus = (crit_mult - 1.0).max(0.5);
+                let new_crit_pct = (cur_crit_pct * (new_c / old_c)).clamp(0.0, 1.0);
+                let crit_ratio = (1.0 + new_crit_pct * bonus) / (1.0 + cur_crit_pct * bonus);
+                multiplier *= crit_ratio;
+                notes.push(format!(
+                    "Weapon base crit {:.2}% -> {:.2}% (~{:+.1}% effective DPS).",
+                    old_c,
+                    new_c,
+                    (crit_ratio - 1.0) * 100.0
+                ));
+            }
+        }
+
+        if let Some(ref d) = mod_deltas {
+            if d.skill_levels_delta != 0 {
+                let lvl_mult = 1.12_f64.powi(d.skill_levels_delta);
+                multiplier *= lvl_mult;
+                changed = true;
+                notes.push(format!(
+                    "{:+} to Level of Skills (~{:+.1}% DPS at ~12%/lvl).",
+                    d.skill_levels_delta,
+                    (lvl_mult - 1.0) * 100.0
+                ));
+            }
+            if candidate.weapon_dps.is_none() && d.attack_cast_speed_delta != 0 {
+                let spd_mult = 1.0 + (d.attack_cast_speed_delta as f64) * 0.005;
+                multiplier *= spd_mult.max(0.5);
+                changed = true;
+                notes.push(format!(
+                    "{:+}% Attack/Cast Speed on slot (~{:+.1}% DPS).",
+                    d.attack_cast_speed_delta,
+                    (spd_mult - 1.0) * 100.0
+                ));
+            }
+            if d.crit_bonus_delta != 0 {
+                let cur_crit_pct = stat_f64(build, "CritChance").unwrap_or(15.0) / 100.0;
+                let crit_mult = stat_f64(build, "CritMultiplier").unwrap_or(2.0);
+                let old_factor = 1.0 + cur_crit_pct * (crit_mult - 1.0).max(0.0);
+                let new_factor = 1.0
+                    + cur_crit_pct
+                        * ((crit_mult - 1.0) + (d.crit_bonus_delta as f64) / 100.0).max(0.0);
+                let cb_ratio = new_factor / old_factor.max(1.0);
+                multiplier *= cb_ratio;
+                changed = true;
+            }
+        }
+
+        if changed {
+            Some(make_proj(cur_dps, cur_dps * multiplier))
+        } else {
+            None
+        }
+    });
+
+    // 2. Projected Life & ES (dynamic scaling estimated from build stats & equipped gear)
     let cur_life = stat_f64(build, "Life").unwrap_or(0.0);
     let cur_es = stat_f64(build, "EnergyShield").unwrap_or(0.0);
+    let (life_scale, es_scale) = estimate_pool_scalers(build, cur_life, cur_es);
 
     let flat_life_delta = mod_deltas
         .as_ref()
         .map(|d| d.life_delta as f64)
         .unwrap_or(0.0);
-    let life_scale = if cur_life <= 1.0 { 0.0 } else { 1.15 };
     let proj_life = (cur_life + flat_life_delta * life_scale).max(1.0);
     let life_projection = if cur_life > 1.0 && flat_life_delta.abs() > 0.0 {
         Some(make_proj(cur_life, proj_life))
@@ -131,7 +193,6 @@ pub(crate) fn simulate_upgrade_on_build(
         (None, Some(o)) => -(o.energy_shield.unwrap_or(0) as f64),
         (None, None) => 0.0,
     };
-    let es_scale = if cur_es > 500.0 { 1.6 } else { 1.1 };
     let proj_es = (cur_es + flat_es_delta * es_scale).max(0.0);
     let es_projection = if flat_es_delta.abs() > 0.0 {
         Some(make_proj(cur_es, proj_es))
@@ -240,6 +301,38 @@ pub(crate) fn simulate_upgrade_on_build(
     })
 }
 
+fn estimate_pool_scalers(build: &PobBuildSummary, cur_life: f64, cur_es: f64) -> (f64, f64) {
+    let level = build.level.parse::<f64>().unwrap_or(1.0);
+    let str_stat = stat_f64(build, "Str").unwrap_or(0.0);
+    let mut gear_life = 0.0;
+    let mut gear_es = 0.0;
+    for item in &build.equipped_items {
+        let p = parse_poe2_item(&item.lines.join("\n"));
+        if let Some(m) = p.mod_summary {
+            gear_life += m.life.max(0) as f64;
+        }
+        if let Some(d) = p.defenses {
+            gear_es += d.energy_shield.unwrap_or(0) as f64;
+        }
+    }
+    let base_life = 28.0 + level * 12.0 + str_stat * 2.0 + gear_life;
+    let life_scale = if cur_life <= 1.0 {
+        0.0
+    } else if base_life > 50.0 {
+        (cur_life / base_life).clamp(1.0, 2.2)
+    } else {
+        1.15
+    };
+    let es_scale = if gear_es > 50.0 && cur_es > 50.0 {
+        (cur_es / gear_es).clamp(1.0, 3.0)
+    } else if cur_es > 500.0 {
+        1.6
+    } else {
+        1.1
+    };
+    (life_scale, es_scale)
+}
+
 fn stat_f64(b: &PobBuildSummary, key: &str) -> Option<f64> {
     b.stats.get(key).and_then(|v| v.parse::<f64>().ok())
 }
@@ -310,5 +403,42 @@ mod tests {
         assert_eq!(dps.projected_after, 150000.0);
         assert_eq!(dps.delta_pct, 50.0);
         assert!(report.ehp_projection.unwrap().delta > 0.0);
+    }
+
+    #[test]
+    fn simulate_upgrade_projects_skill_levels_on_amulet() {
+        let mut stats = BTreeMap::new();
+        stats.insert("TotalDPS".into(), "100000".into());
+        stats.insert("Life".into(), "2000".into());
+
+        let build = PobBuildSummary {
+            source: "test".into(),
+            class_name: "Sorceress".into(),
+            ascendancy: "Stormweaver".into(),
+            level: "88".into(),
+            stats,
+            skills: vec![],
+            equipped_items: vec![PobEquippedItem {
+                slot: "Amulet".into(),
+                lines: vec![
+                    "Rarity: RARE".into(),
+                    "Old Amulet".into(),
+                    "+50 to maximum Life".into(),
+                ],
+            }],
+            passive_nodes_count: 0,
+            passive_nodes: vec![],
+        };
+
+        let new_ammy = parse_poe2_item(
+            "Item Class: Amulets\nRarity: Rare\nGod Amulet\n--------\n+2 to Level of all Spell Skills\n+60 to maximum Life\n",
+        );
+
+        let report = simulate_upgrade_on_build(&build, &new_ammy, Some("Amulet")).unwrap();
+        assert_eq!(report.verdict, "clear_upgrade");
+        let dps = report
+            .dps_projection
+            .expect("dps projection from +2 skills");
+        assert!(dps.delta_pct > 24.0);
     }
 }

@@ -201,6 +201,43 @@ pub(crate) fn audit_build_summary(build: PobBuildSummary) -> BuildAuditReport {
                 ),
             });
         }
+
+        if is_endgame && !low.contains("corrupted") {
+            let parsed_it = parse_poe2_item(&joined.replace(" | ", "\n"));
+            let sockets_count = parsed_it
+                .sockets
+                .as_deref()
+                .map(|s| s.chars().filter(|c| c.is_ascii_alphabetic()).count())
+                .unwrap_or(0);
+            let has_rune = low.contains("{rune}")
+                || low.contains("rune:")
+                || low.contains("soul core")
+                || low.contains("руна");
+            if sockets_count > 0 && !has_rune {
+                findings.push(AuditFinding {
+                    severity: "tip",
+                    category: "gear",
+                    message: format!(
+                        "Slot [{}] has {} rune socket(s) with no Rune/Soul Core detected.",
+                        item.slot, sockets_count
+                    ),
+                });
+            }
+
+            if (item.slot == "Weapon 1" || item.slot == "Body Armour")
+                && parsed_it.quality.unwrap_or(0) < 20
+            {
+                findings.push(AuditFinding {
+                    severity: "tip",
+                    category: "gear",
+                    message: format!(
+                        "Slot [{}] has Quality {}% (< 20%) — use Whetstones/Scraps for free base scaling.",
+                        item.slot,
+                        parsed_it.quality.unwrap_or(0)
+                    ),
+                });
+            }
+        }
     }
 
     if is_endgame && !build.equipped_items.is_empty() && !has_charm {
@@ -211,13 +248,21 @@ pub(crate) fn audit_build_summary(build: PobBuildSummary) -> BuildAuditReport {
         });
     }
 
-    // 5. Check Skill & Support conflicts (Brutality on elemental gear/skills, unsupported skills, low gem levels)
+    // 5. Check Skill & Support conflicts (Brutality, Elemental Focus, duplicate supports, unsupported skills, low gem levels)
     let mut has_blind_source = false;
+    let mut has_spirit_skill = false;
+    let mut support_usage: HashMap<String, Vec<String>> = HashMap::new();
     for sg in &build.skills {
         if !sg.enabled || sg.gems.is_empty() {
             continue;
         }
-        let gem_names: Vec<String> = sg.gems.iter().map(|g| g.name.to_lowercase()).collect();
+        let main_name = sg.gems[0].name.clone();
+        let gem_names: Vec<String> = sg
+            .gems
+            .iter()
+            .filter(|g| g.enabled)
+            .map(|g| g.name.to_lowercase())
+            .collect();
         if gem_names.iter().any(|n| {
             n.contains("blind")
                 || n.contains("surprise attack")
@@ -225,6 +270,28 @@ pub(crate) fn audit_build_summary(build: PobBuildSummary) -> BuildAuditReport {
                 || n.contains("внезапн")
         }) {
             has_blind_source = true;
+        }
+        if gem_names.iter().any(|n| {
+            n.contains("herald")
+                || n.contains("cast on")
+                || n.contains("ghost dance")
+                || n.contains("wind dancer")
+                || n.contains("grim feast")
+                || n.contains("archmage")
+                || n.contains("blasphemy")
+                || n.contains("skeletal")
+                || n.contains("raging spirits")
+                || n.contains("combat frenzy")
+        }) {
+            has_spirit_skill = true;
+        }
+
+        // Track support gems (gems after index 0) for PoE 2 duplicate support check
+        for sup in sg.gems.iter().skip(1).filter(|g| g.enabled) {
+            support_usage
+                .entry(sup.name.clone())
+                .or_default()
+                .push(main_name.clone());
         }
 
         let has_brutality = gem_names
@@ -244,6 +311,28 @@ pub(crate) fn audit_build_summary(build: PobBuildSummary) -> BuildAuditReport {
                 category: "skills",
                 message: format!(
                     "Skill group [{}] uses Brutality, which zeroes out elemental damage on your elemental skill/weapon/quiver!",
+                    sg.gems[0].name
+                ),
+            });
+        }
+
+        let has_ele_focus = gem_names
+            .iter()
+            .any(|n| n.contains("elemental focus") || n.contains("концентрация стихий"));
+        let needs_ailment = gem_names.iter().any(|n| {
+            n.contains("freeze")
+                || n.contains("ignite")
+                || n.contains("shock")
+                || n.contains("herald of ice")
+                || n.contains("herald of thunder")
+                || n.contains("cast on ")
+        });
+        if has_ele_focus && needs_ailment {
+            findings.push(AuditFinding {
+                severity: "warning",
+                category: "skills",
+                message: format!(
+                    "Skill group [{}] links Elemental Focus on an ailment-reliant skill — Elemental Focus prevents Freeze/Shock/Ignite!",
                     sg.gems[0].name
                 ),
             });
@@ -271,6 +360,38 @@ pub(crate) fn audit_build_summary(build: PobBuildSummary) -> BuildAuditReport {
                 ),
             });
         }
+    }
+
+    let mut dup_supports: Vec<(String, Vec<String>)> = support_usage
+        .into_iter()
+        .filter(|(_, owners)| owners.len() > 1)
+        .collect();
+    dup_supports.sort_by(|a, b| a.0.cmp(&b.0));
+    for (sup_name, owners) in dup_supports {
+        findings.push(AuditFinding {
+            severity: "warning",
+            category: "skills",
+            message: format!(
+                "Duplicate support gem [{}] used in multiple skills ({}) — PoE 2 restricts most support gems to 1 copy per character.",
+                sup_name,
+                owners.join(", ")
+            ),
+        });
+    }
+
+    if let Some(spirit) = stat_f64(&build, "Spirit")
+        && spirit >= 60.0
+        && !build.skills.is_empty()
+        && !has_spirit_skill
+    {
+        findings.push(AuditFinding {
+            severity: "tip",
+            category: "skills",
+            message: format!(
+                "Character has {:.0} Spirit but no persistent aura/Herald/Cast-on/Minion skill detected — allocate Spirit gems for free power.",
+                spirit
+            ),
+        });
     }
 
     // 6. Check Ascendancy synergy (Infiltrator + Blind if Stolen Sight allocated)
@@ -576,5 +697,63 @@ mod tests {
         assert!(!diff.skill_changes.is_empty());
         assert_eq!(diff.added_passive_nodes, vec!["30"]);
         assert_eq!(diff.removed_passive_nodes, vec!["20"]);
+    }
+
+    #[test]
+    fn audit_flags_duplicate_supports_and_elemental_focus_on_herald() {
+        let mut build = sample_build("2200", "0", false);
+        build.skills = vec![
+            PobSkillGroup {
+                slot: "Weapon 1".into(),
+                enabled: true,
+                gems: vec![
+                    PobGem {
+                        name: "Spark".into(),
+                        level: "20".into(),
+                        enabled: true,
+                    },
+                    PobGem {
+                        name: "Arcane Tempo".into(),
+                        level: "20".into(),
+                        enabled: true,
+                    },
+                ],
+            },
+            PobSkillGroup {
+                slot: "Body Armour".into(),
+                enabled: true,
+                gems: vec![
+                    PobGem {
+                        name: "Herald of Ice".into(),
+                        level: "20".into(),
+                        enabled: true,
+                    },
+                    PobGem {
+                        name: "Arcane Tempo".into(),
+                        level: "20".into(),
+                        enabled: true,
+                    },
+                    PobGem {
+                        name: "Elemental Focus".into(),
+                        level: "20".into(),
+                        enabled: true,
+                    },
+                ],
+            },
+        ];
+
+        let report = audit_build_summary(build);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.message.contains("Duplicate support gem [Arcane Tempo]"))
+        );
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.message.contains("Elemental Focus"))
+        );
     }
 }

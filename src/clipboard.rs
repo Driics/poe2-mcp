@@ -38,6 +38,12 @@ pub struct ItemComparison {
 #[derive(Debug, Serialize)]
 pub struct ModDeltas {
     pub life_delta: i32,
+    pub mana_delta: i32,
+    pub spirit_delta: i32,
+    pub skill_levels_delta: i32,
+    pub item_rarity_delta: i32,
+    pub attack_cast_speed_delta: i32,
+    pub crit_bonus_delta: i32,
     pub fire_res_delta: i32,
     pub cold_res_delta: i32,
     pub lightning_res_delta: i32,
@@ -360,6 +366,12 @@ pub(crate) fn compute_mod_deltas(
     let o = old_m.unwrap_or(&z);
     Some(ModDeltas {
         life_delta: n.life - o.life,
+        mana_delta: n.mana - o.mana,
+        spirit_delta: n.spirit - o.spirit,
+        skill_levels_delta: n.skill_levels - o.skill_levels,
+        item_rarity_delta: n.item_rarity - o.item_rarity,
+        attack_cast_speed_delta: n.attack_cast_speed - o.attack_cast_speed,
+        crit_bonus_delta: n.crit_bonus - o.crit_bonus,
         fire_res_delta: n.fire_res - o.fire_res,
         cold_res_delta: n.cold_res - o.cold_res,
         lightning_res_delta: n.lightning_res - o.lightning_res,
@@ -488,6 +500,12 @@ mod tests {
         stats.insert("FireResist".into(), "76".into());
         let deltas = ModDeltas {
             life_delta: 20,
+            mana_delta: 0,
+            spirit_delta: 0,
+            skill_levels_delta: 0,
+            item_rarity_delta: 0,
+            attack_cast_speed_delta: 0,
+            crit_bonus_delta: 0,
             fire_res_delta: -20,
             cold_res_delta: 0,
             lightning_res_delta: 0,

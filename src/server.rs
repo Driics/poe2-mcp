@@ -137,6 +137,10 @@ pub struct SearchTradeParams {
     pub min_spirit: Option<u32>,
     /// Minimum +maximum Life.
     pub min_life: Option<i32>,
+    /// Minimum +maximum Mana.
+    pub min_mana: Option<i32>,
+    /// Minimum % increased Rarity of Items found.
+    pub min_item_rarity: Option<i32>,
     /// Minimum total elemental resistances (pseudo sum of Fire+Cold+Lightning).
     pub min_total_ele_res: Option<i32>,
     /// Minimum Chaos Resistance.
@@ -501,6 +505,8 @@ impl Poe2Server {
                 min_es: params.min_es,
                 min_spirit: params.min_spirit,
                 min_life: params.min_life,
+                min_mana: params.min_mana,
+                min_item_rarity: params.min_item_rarity,
                 min_total_ele_res: params.min_total_ele_res,
                 min_chaos_res: params.min_chaos_res,
                 min_movement_speed: params.min_movement_speed,

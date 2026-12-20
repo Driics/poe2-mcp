@@ -62,6 +62,8 @@ pub struct ResolvedTreeReport {
     pub allocated_jewel_sockets: usize,
     pub nearest_jewel_sockets: Vec<PathSuggestion>,
     pub search_matches: Vec<PathSuggestion>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub anoint_candidates: Vec<ResolvedNode>,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -78,6 +80,7 @@ pub struct PathSuggestion {
     pub kind: String,
     pub stats: Vec<String>,
     pub points_needed: usize,
+    pub value_per_point: f64,
     pub path_names: Vec<String>,
 }
 
@@ -257,6 +260,7 @@ pub fn resolve_passive_tree(
                 kind: "JewelSocket".into(),
                 stats: n.stats.clone(),
                 points_needed: d,
+                value_per_point: ((1.0 / (d as f64)) * 100.0).round() / 100.0,
                 path_names: build_path(id),
             })
         })
@@ -286,6 +290,8 @@ pub fn resolve_passive_tree(
                     return None;
                 }
             }
+            let stat_weight = (n.stats.len().max(1) as f64) + if n.is_keystone { 2.0 } else { 1.0 };
+            let vpp = ((stat_weight / (d as f64)) * 100.0).round() / 100.0;
             Some(PathSuggestion {
                 target_id: id,
                 target_name: name,
@@ -296,12 +302,61 @@ pub fn resolve_passive_tree(
                 },
                 stats: n.stats.clone(),
                 points_needed: d,
+                value_per_point: vpp,
                 path_names: build_path(id),
             })
         })
         .collect();
     search_matches.sort_by_key(|s| (s.points_needed, s.target_id));
     search_matches.truncate(15);
+
+    // Global Amulet Instill / Anoint candidates (all unallocated non-ascendancy Notables across the whole tree)
+    let mut anoint_candidates: Vec<(usize, ResolvedNode)> = if let Some(ref needle) = q_low {
+        tree.nodes
+            .iter()
+            .filter(|(id, n)| {
+                n.is_notable
+                    && !n.is_keystone
+                    && n.ascendancy_name.is_none()
+                    && !allocated_set.contains(id)
+            })
+            .filter_map(|(&id, n)| {
+                let name = n.name.clone().unwrap_or_default();
+                let mut score = 0usize;
+                if name.to_lowercase().contains(needle) {
+                    score += 2;
+                }
+                for st in &n.stats {
+                    if st.to_lowercase().contains(needle) {
+                        score += 2;
+                    }
+                }
+                if score == 0 {
+                    return None;
+                }
+                // Bonus for distant notables that are expensive to path to manually
+                if !dist.contains_key(&id) || dist.get(&id).copied().unwrap_or(99) > 6 {
+                    score += 1;
+                }
+                Some((
+                    score,
+                    ResolvedNode {
+                        id,
+                        name,
+                        stats: n.stats.clone(),
+                    },
+                ))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    anoint_candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.id.cmp(&b.1.id)));
+    let anoint_candidates: Vec<ResolvedNode> = anoint_candidates
+        .into_iter()
+        .take(10)
+        .map(|(_, node)| node)
+        .collect();
 
     Ok(ResolvedTreeReport {
         tree_json_path: tree_path.display().to_string(),
@@ -311,6 +366,7 @@ pub fn resolve_passive_tree(
         allocated_jewel_sockets,
         nearest_jewel_sockets: nearest_jewels,
         search_matches,
+        anoint_candidates,
     })
 }
 
@@ -426,5 +482,8 @@ mod tests {
 
         assert_eq!(report.search_matches.len(), 1);
         assert_eq!(report.search_matches[0].target_name, "Lightning Rod");
+        assert!(report.search_matches[0].value_per_point > 0.0);
+        assert_eq!(report.anoint_candidates.len(), 1);
+        assert_eq!(report.anoint_candidates[0].name, "Lightning Rod");
     }
 }

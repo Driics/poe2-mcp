@@ -19,6 +19,13 @@ pub struct ParsedItem {
 #[derive(Debug, Serialize, Default, Clone, PartialEq, Eq)]
 pub struct ItemModSummary {
     pub life: i32,
+    pub mana: i32,
+    pub spirit: i32,
+    pub skill_levels: i32,
+    pub item_rarity: i32,
+    pub attack_cast_speed: i32,
+    pub crit_chance_inc: i32,
+    pub crit_bonus: i32,
     pub fire_res: i32,
     pub cold_res: i32,
     pub lightning_res: i32,
@@ -33,6 +40,13 @@ pub struct ItemModSummary {
 impl ItemModSummary {
     pub fn is_empty(&self) -> bool {
         self.life == 0
+            && self.mana == 0
+            && self.spirit == 0
+            && self.skill_levels == 0
+            && self.item_rarity == 0
+            && self.attack_cast_speed == 0
+            && self.crit_chance_inc == 0
+            && self.crit_bonus == 0
             && self.fire_res == 0
             && self.cold_res == 0
             && self.lightning_res == 0
@@ -422,6 +436,39 @@ fn summarize_mods(mods: &[String]) -> ItemModSummary {
             && !low.contains("приспешник")
         {
             s.life += val;
+        } else if (low.contains("to maximum mana") || low.contains("к максимуму маны"))
+            && !low.contains("minion")
+        {
+            s.mana += val;
+        } else if (low.contains("to spirit") || low.contains("к духу"))
+            && !low.contains("increased spirit")
+        {
+            s.spirit += val;
+        } else if (low.contains("to level of all") && low.contains("skill"))
+            || (low.contains("к уровню всех") && low.contains("умени"))
+        {
+            s.skill_levels += val;
+        } else if low.contains("increased rarity of items found")
+            || low.contains("повышение редкости найденных предметов")
+        {
+            s.item_rarity += val;
+        } else if low.contains("increased attack speed")
+            || low.contains("increased cast speed")
+            || low.contains("к скорости атаки")
+            || low.contains("к скорости сотворения чар")
+        {
+            s.attack_cast_speed += val;
+        } else if (low.contains("increased critical hit chance")
+            || low.contains("increased critical strike chance")
+            || low.contains("к шансу крит"))
+            && !low.contains("monster")
+        {
+            s.crit_chance_inc += val;
+        } else if low.contains("to critical damage bonus")
+            || low.contains("to critical strike multiplier")
+            || low.contains("к множителю крит")
+        {
+            s.crit_bonus += val;
         } else if low.contains("to all elemental resistances")
             || low.contains("к сопротивлению всем стихиям")
         {

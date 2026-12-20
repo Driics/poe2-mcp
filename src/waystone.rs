@@ -7,8 +7,10 @@ pub struct WaystoneAuditReport {
     pub name: String,
     pub tier: Option<u32>,
     pub is_corrupted: bool,
-    pub danger_score: u32,     // 0..=100
-    pub verdict: &'static str, // "safe" | "caution" | "dangerous" | "rip_reroll"
+    pub danger_score: u32,         // 0..=100
+    pub juice_score: u32,          // 0..=100
+    pub verdict: &'static str,     // "safe" | "caution" | "dangerous" | "rip_reroll"
+    pub risk_reward: &'static str, // "high_value_safe" | "worth_running" | "high_risk_high_reward" | "bad_ratio_reroll"
     pub juice: WaystoneJuice,
     pub dangers: Vec<WaystoneFinding>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -84,6 +86,34 @@ pub(crate) fn analyze_waystone(raw: &str, build: Option<&PobBuildSummary>) -> Wa
     let is_es_build = build
         .and_then(|b| b.stats.get("EnergyShield")?.parse::<f64>().ok())
         .is_some_and(|es| es > 1000.0);
+
+    let (is_ele_build, is_ailment_build) = build
+        .map(|b| {
+            let all_gems: Vec<String> = b
+                .skills
+                .iter()
+                .filter(|sg| sg.enabled)
+                .flat_map(|sg| sg.gems.iter().map(|g| g.name.to_lowercase()))
+                .collect();
+            let ele = all_gems.iter().any(|n| {
+                n.contains("lightning")
+                    || n.contains("fire")
+                    || n.contains("cold")
+                    || n.contains("spark")
+                    || n.contains("frost")
+                    || n.contains("flame")
+            });
+            let ailment = all_gems.iter().any(|n| {
+                n.contains("freeze")
+                    || n.contains("ignite")
+                    || n.contains("shock")
+                    || n.contains("herald of ice")
+                    || n.contains("herald of thunder")
+                    || n.contains("cast on ")
+            });
+            (ele, ailment)
+        })
+        .unwrap_or((false, false));
 
     let sections: Vec<Vec<&str>> = raw
         .split("--------")
@@ -292,6 +322,40 @@ pub(crate) fn analyze_waystone(raw: &str, build: Option<&PobBuildSummary>) -> Wa
                 mod_text: line.to_string(),
                 reason: "Flat multiplier to all monster damage.".into(),
             });
+        } else if (low.contains("monster") && low.contains("elemental resistances"))
+            || (low.contains("монстр") && low.contains("сопротивлению стихиям"))
+        {
+            if is_ele_build {
+                score += 10;
+            }
+            dangers.push(WaystoneFinding {
+                severity: if is_ele_build { "warning" } else { "info" },
+                category: "dps_brick",
+                mod_text: line.to_string(),
+                reason: if is_ele_build {
+                    "Your elemental build will deal noticeably less DPS without Penetration/Exposure/Curse."
+                        .into()
+                } else {
+                    "Monsters have elevated elemental resistances.".into()
+                },
+            });
+        } else if low.contains("avoid elemental ailments")
+            || low.contains("избежать стихийных состояний")
+        {
+            if is_ailment_build {
+                score += 15;
+            }
+            dangers.push(WaystoneFinding {
+                severity: if is_ailment_build { "warning" } else { "info" },
+                category: "dps_brick",
+                mod_text: line.to_string(),
+                reason: if is_ailment_build {
+                    "Disrupts Freeze/Shock/Ignite triggers (Heralds / Cast-on) on your build."
+                        .into()
+                } else {
+                    "Monsters resist elemental ailments.".into()
+                },
+            });
         }
     }
 
@@ -327,11 +391,28 @@ pub(crate) fn analyze_waystone(raw: &str, build: Option<&PobBuildSummary>) -> Wa
     }
 
     let danger_score = score.min(100);
+    let juice_raw: i32 = juice.waystone_drop_chance_pct.unwrap_or(0) / 4
+        + juice.item_rarity_pct.unwrap_or(0) / 2
+        + juice.item_quantity_pct.unwrap_or(0)
+        + juice.pack_size_pct.unwrap_or(0)
+        + juice.delirium_pct.unwrap_or(0) / 2;
+    let juice_score = (juice_raw.max(0) as u32).min(100);
+
     let verdict = match danger_score {
         0..=19 => "safe",
         20..=44 => "caution",
         45..=69 => "dangerous",
         _ => "rip_reroll",
+    };
+
+    let risk_reward = if danger_score <= 25 && juice_score >= 45 {
+        "high_value_safe"
+    } else if danger_score >= 60 && juice_score < 50 {
+        "bad_ratio_reroll"
+    } else if danger_score >= 55 && juice_score >= 50 {
+        "high_risk_high_reward"
+    } else {
+        "worth_running"
     };
 
     let build_context =
@@ -342,7 +423,9 @@ pub(crate) fn analyze_waystone(raw: &str, build: Option<&PobBuildSummary>) -> Wa
         tier,
         is_corrupted,
         danger_score,
+        juice_score,
         verdict,
+        risk_reward,
         juice,
         dangers,
         build_context,
@@ -432,5 +515,7 @@ Waystone Drop Chance: +60%
         assert_eq!(report.verdict, "safe");
         assert_eq!(report.danger_score, 0);
         assert_eq!(report.juice.pack_size_pct, Some(25));
+        assert!(report.juice_score > 0);
+        assert_eq!(report.risk_reward, "high_value_safe");
     }
 }

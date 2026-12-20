@@ -23,6 +23,8 @@ pub struct TradeSearchQuery {
     pub min_es: Option<u32>,
     pub min_spirit: Option<u32>,
     pub min_life: Option<i32>,
+    pub min_mana: Option<i32>,
+    pub min_item_rarity: Option<i32>,
     pub min_total_ele_res: Option<i32>,
     pub min_chaos_res: Option<i32>,
     pub min_movement_speed: Option<i32>,
@@ -227,6 +229,11 @@ pub(crate) fn build_rare_query_from_item(
 
     if let Some(ref m) = parsed.mod_summary {
         q.min_life = relax_i32(m.life, 40);
+        q.min_mana = relax_i32(m.mana, 80);
+        q.min_item_rarity = relax_i32(m.item_rarity, 25);
+        if q.min_spirit.is_none() && m.spirit >= 25 {
+            q.min_spirit = Some(m.spirit as u32);
+        }
         q.min_total_ele_res = relax_i32(m.total_ele_res, 40);
         q.min_chaos_res = relax_i32(m.chaos_res, 15);
         if m.movement_speed >= 15 {
@@ -308,6 +315,18 @@ pub(crate) fn build_trade_payload(q: &TradeSearchQuery) -> Value {
         stat_filters.push(json!({
             "id": "explicit.stat_3299347043",
             "value": { "min": life }
+        }));
+    }
+    if let Some(mana) = q.min_mana {
+        stat_filters.push(json!({
+            "id": "explicit.stat_1050105434",
+            "value": { "min": mana }
+        }));
+    }
+    if let Some(rarity) = q.min_item_rarity {
+        stat_filters.push(json!({
+            "id": "explicit.stat_3917489142",
+            "value": { "min": rarity }
         }));
     }
     if let Some(ms) = q.min_movement_speed {
