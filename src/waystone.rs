@@ -4,8 +4,11 @@ use serde::Serialize;
 
 #[derive(Debug, Serialize)]
 pub struct WaystoneAuditReport {
+    pub kind: &'static str, // "waystone" | "precursor_tablet"
     pub name: String,
     pub tier: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tablet_info: Option<PrecursorTabletInfo>,
     pub is_corrupted: bool,
     pub danger_score: u32,         // 0..=100
     pub juice_score: u32,          // 0..=100
@@ -15,6 +18,13 @@ pub struct WaystoneAuditReport {
     pub dangers: Vec<WaystoneFinding>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub build_context: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PrecursorTabletInfo {
+    pub mechanic: String,
+    pub maps_in_range: Option<u32>,
+    pub notable_mods: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Default)]
@@ -133,8 +143,37 @@ pub(crate) fn analyze_waystone(raw: &str, build: Option<&PobBuildSummary>) -> Wa
         }
     }
 
+    let raw_low = raw.to_lowercase();
+    let is_tablet = raw_low.contains("tablet")
+        || raw_low.contains("плитк")
+        || raw_low.contains("таблетк")
+        || raw_low.contains("maps in range");
+
+    let mut tablet_maps_in_range: Option<u32> = None;
+    let mut tablet_notable_mods: Vec<String> = Vec::new();
+
     for line in raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
         let low = line.to_lowercase();
+
+        if is_tablet {
+            if low.contains("maps in range") || low.contains("карт в радиусе") {
+                tablet_maps_in_range = parse_first_u32(line);
+            }
+            if low.contains("quantity of items")
+                || low.contains("rarity of items")
+                || low.contains("pack size")
+                || low.contains("rare monsters")
+                || low.contains("breaches")
+                || low.contains("splinters")
+                || low.contains("tribute")
+                || low.contains("logbook")
+                || low.contains("количества найденных")
+                || low.contains("редкости найденных")
+                || low.contains("размера групп")
+            {
+                tablet_notable_mods.push(line.to_string());
+            }
+        }
 
         if low == "corrupted" || low == "осквернено" {
             is_corrupted = true;
@@ -391,11 +430,41 @@ pub(crate) fn analyze_waystone(raw: &str, build: Option<&PobBuildSummary>) -> Wa
     }
 
     let danger_score = score.min(100);
-    let juice_raw: i32 = juice.waystone_drop_chance_pct.unwrap_or(0) / 4
+    let tablet_info = if is_tablet {
+        let mechanic = if raw_low.contains("breach") || raw_low.contains("разлом") {
+            "Breach"
+        } else if raw_low.contains("ritual") || raw_low.contains("ритуал") {
+            "Ritual"
+        } else if raw_low.contains("delirium") || raw_low.contains("делириум") {
+            "Delirium"
+        } else if raw_low.contains("expedition") || raw_low.contains("экспедиц") {
+            "Expedition"
+        } else if raw_low.contains("overseer")
+            || raw_low.contains("boss")
+            || raw_low.contains("босс")
+        {
+            "Overseer / Boss"
+        } else {
+            "Irradiated / General"
+        };
+        Some(PrecursorTabletInfo {
+            mechanic: mechanic.to_string(),
+            maps_in_range: tablet_maps_in_range,
+            notable_mods: tablet_notable_mods,
+        })
+    } else {
+        None
+    };
+
+    let mut juice_raw: i32 = juice.waystone_drop_chance_pct.unwrap_or(0) / 4
         + juice.item_rarity_pct.unwrap_or(0) / 2
         + juice.item_quantity_pct.unwrap_or(0)
         + juice.pack_size_pct.unwrap_or(0)
         + juice.delirium_pct.unwrap_or(0) / 2;
+    if let Some(ref ti) = tablet_info {
+        juice_raw += (ti.maps_in_range.unwrap_or(0) as i32) * 3;
+        juice_raw += (ti.notable_mods.len() as i32) * 15;
+    }
     let juice_score = (juice_raw.max(0) as u32).min(100);
 
     let verdict = match danger_score {
@@ -419,8 +488,14 @@ pub(crate) fn analyze_waystone(raw: &str, build: Option<&PobBuildSummary>) -> Wa
         build.map(|b| format!("Level {} {} ({})", b.level, b.class_name, b.ascendancy));
 
     WaystoneAuditReport {
+        kind: if is_tablet {
+            "precursor_tablet"
+        } else {
+            "waystone"
+        },
         name: name_lines.join(" — "),
         tier,
+        tablet_info,
         is_corrupted,
         danger_score,
         juice_score,
@@ -517,5 +592,25 @@ Waystone Drop Chance: +60%
         assert_eq!(report.juice.pack_size_pct, Some(25));
         assert!(report.juice_score > 0);
         assert_eq!(report.risk_reward, "high_value_safe");
+    }
+
+    #[test]
+    fn audit_waystone_recognizes_precursor_tablet() {
+        let raw = "\
+Item Class: Tablet
+Rarity: Magic
+Bountiful Breach Precursor Tablet of the Horde
+--------
+8 Maps in Range are affected by Breach
+7% increased Quantity of Items found in your Maps
+18% increased Rarity of Items found in your Maps
+";
+        let report = analyze_waystone(raw, None);
+        assert_eq!(report.kind, "precursor_tablet");
+        let ti = report.tablet_info.expect("tablet info");
+        assert_eq!(ti.mechanic, "Breach");
+        assert_eq!(ti.maps_in_range, Some(8));
+        assert_eq!(ti.notable_mods.len(), 2);
+        assert!(report.juice_score >= 50);
     }
 }

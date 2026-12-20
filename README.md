@@ -49,6 +49,18 @@ Fast, cross-platform local **Model Context Protocol (MCP)** server written in Ru
 
 ---
 
+## What You Can Ask Your AI
+
+- *"Audit my latest PoB2 build and list the top 5 cheapest upgrades."* → `audit_build` + `decode_pob2`
+- *"I just pressed `Ctrl+Alt+C` on these boots — are they an upgrade, and what's the safest way to finish crafting them?"* → `simulate_upgrade` + `craft_advisor` + `validate_craft_plan`
+- *"Check this Waystone / Precursor Tablet I copied — will it rip my build?"* → `audit_waystone`
+- *"Price-check the rare bow in my clipboard and find a better one under 25 Exalted."* → `price_check_rare` + `search_trade`
+- *"What are the best next 6 passive points and best Amulet Anoint for Lightning damage?"* → `resolve_passive_tree`
+- *"How fast am I farming tonight, and save a progress snapshot + HTML dashboard."* → `farming_stats` + `record_snapshot` + `export_dashboard`
+- *"Did I miss any permanent Spirit or Passive Skill Book bosses in Act 1–3?"* → `campaign_bonuses`
+
+---
+
 ## Quickstart
 
 ### 1. Download or Build

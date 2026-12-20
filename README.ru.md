@@ -40,6 +40,16 @@
 - **Resources:** `poe2://build/latest`, `poe2://session/current`, `poe2://economy/currency`, `poe2://history/progress`
 - **Prompts:** `audit_my_build`, `evaluate_clipboard_upgrade`, `plan_next_passives`, `check_waystone_safety`
 
+## Примеры запросов к ИИ-ассистенту
+
+- *«Сделай аудит моего последнего PoB2 билда и назови топ-5 дешёвых апгрейдов»* → `audit_build` + `decode_pob2`
+- *«Я скопировал эти сапоги через `Ctrl+Alt+C` — они лучше текущих? Как безопасно их докрафтить?»* → `simulate_upgrade` + `craft_advisor` + `validate_craft_plan`
+- *«Проверь скопированный Waystone / Precursor Tablet — не убьёт ли он мой билд?»* → `audit_waystone`
+- *«Оцени редкий лук в буфере обмена и найди вариант получше до 25 Exalted»* → `price_check_rare` + `search_trade`
+- *«Куда вложить следующие 6 очков пассивок и какой лучший Anoint на амулет под Lightning?»* → `resolve_passive_tree`
+- *«Покажи статистику фарма за сессию, сохрани снапшот и выгрузи HTML-дашборд»* → `farming_stats` + `record_snapshot` + `export_dashboard`
+- *«Какие постоянные бонусы кампании (Spirit / Passive Books) я мог пропустить?»* → `campaign_bonuses`
+
 ## Быстрый старт
 
 Скачай готовый бинарник из [GitHub Releases](https://github.com/Driics/poe2-mcp/releases) или собери из исходников (`cargo build --release`).
