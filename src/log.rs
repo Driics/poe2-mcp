@@ -406,6 +406,7 @@ fn is_level_up(msg: &str) -> bool {
     }
     msg.contains("is now level ")
         || msg.contains("достигает уровня ")
+        || (msg.contains("достигает ") && msg.contains(" уровня"))
         || msg.contains("теперь имеет уровень ")
         || msg.contains("получает уровень ")
 }
@@ -422,6 +423,21 @@ fn is_incoming_whisper(msg: &str) -> bool {
 }
 
 fn extract_entered_zone(msg: &str) -> Option<String> {
+    if let Some(idx) = msg.find("[SCENE] Set Source [") {
+        let rest = &msg[idx + "[SCENE] Set Source [".len()..];
+        if let Some(end) = rest.find(']') {
+            let zone = rest[..end].trim();
+            if !zone.is_empty()
+                && zone != "(null)"
+                && !zone.eq_ignore_ascii_case("login")
+                && !zone.eq_ignore_ascii_case("characterselect")
+            {
+                return Some(zone.to_string());
+            }
+        }
+        return None;
+    }
+
     if is_chat_message(msg) {
         return None;
     }
@@ -563,5 +579,18 @@ mod tests {
         assert_eq!(stats.hideout_time_pct, 25.0);
         assert_eq!(stats.recent_runs.len(), 2);
         assert_eq!(stats.recent_runs[0].deaths, 1);
+    }
+
+    #[test]
+    fn poe2_live_scene_and_ru_level_up_format_parsed() {
+        let log_text = "\
+2026/12/20 16:17:23 22568406 775ae813 [INFO Client 23272] [SCENE] Set Source [(null)]
+2026/12/20 16:17:23 22568421 775ae813 [INFO Client 23272] [SCENE] Set Source [Топи химеридов]
+2026/12/20 16:18:13 22618750 3ef23181 [INFO Client 23272] : StealthDik (Лазутчик) достигает 34 уровня
+";
+        let stats = compute_farming_stats("Client.txt", log_text);
+        assert_eq!(stats.current_zone.as_deref(), Some("Топи химеридов"));
+        assert_eq!(stats.combat_zones_entered, 1);
+        assert_eq!(stats.levels_gained, 1);
     }
 }
