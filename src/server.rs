@@ -1,4 +1,4 @@
-use crate::{api, audit, clipboard, item, log, pob, tree};
+use crate::{api, audit, clipboard, item, log, meta, pob, trade, tree};
 use rmcp::{
     ErrorData, RoleServer, ServerHandler,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
@@ -100,6 +100,76 @@ pub struct FetchEconomyParams {
 pub struct FetchGggCharacterParams {
     /// Character name (defaults to POE2_CHARACTER env var).
     pub character_name: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct FarmingStatsParams {
+    /// Optional explicit path to PoE 2 Client.txt.
+    pub log_path: Option<String>,
+    /// Kilobytes to inspect from the end of Client.txt (default 2048).
+    pub tail_kb: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SearchTradeParams {
+    /// League name (defaults to POE2_LEAGUE or 'Standard').
+    pub league: Option<String>,
+    /// Item category (e.g. 'Boots', 'Bow', 'Body Armour', 'Ring', 'Amulet', 'Quiver', 'Crossbow', 'Focus').
+    pub category: Option<String>,
+    /// Optional exact base type or unique name.
+    pub item_type: Option<String>,
+    /// Minimum total weapon DPS.
+    pub min_dps: Option<f64>,
+    /// Minimum physical DPS.
+    pub min_pdps: Option<f64>,
+    /// Minimum elemental DPS.
+    pub min_edps: Option<f64>,
+    /// Minimum Armour.
+    pub min_armour: Option<u32>,
+    /// Minimum Evasion.
+    pub min_evasion: Option<u32>,
+    /// Minimum Energy Shield.
+    pub min_es: Option<u32>,
+    /// Minimum Spirit.
+    pub min_spirit: Option<u32>,
+    /// Minimum +maximum Life.
+    pub min_life: Option<i32>,
+    /// Minimum total elemental resistances (pseudo sum of Fire+Cold+Lightning).
+    pub min_total_ele_res: Option<i32>,
+    /// Minimum Chaos Resistance.
+    pub min_chaos_res: Option<i32>,
+    /// Minimum % increased Movement Speed.
+    pub min_movement_speed: Option<i32>,
+    /// Maximum price in Exalted Orbs.
+    pub max_price_exalted: Option<f64>,
+    /// Maximum price in Divine Orbs (takes priority over max_price_exalted).
+    pub max_price_divine: Option<f64>,
+    /// Only show online sellers (default true).
+    pub online_only: Option<bool>,
+    /// Number of listings to fetch (default 8, max 10).
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PriceCheckRareParams {
+    /// League name (defaults to POE2_LEAGUE or 'Standard').
+    pub league: Option<String>,
+    /// Optional raw item tooltip text. Omit to read from the OS clipboard (Ctrl+C in PoE 2).
+    pub text: Option<String>,
+    /// Number of comparable listings to fetch (default 8, max 10).
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CompareMetaBuildsParams {
+    /// League name (defaults to POE2_LEAGUE or 'Standard').
+    pub league: Option<String>,
+    /// Optional ascendancy name (auto-detected from PoB2 build if omitted).
+    pub ascendancy: Option<String>,
+    /// Optional main skill name (auto-detected from PoB2 build if omitted).
+    pub skill: Option<String>,
+    /// Optional pobb.in URL, PoB2 export code, or XML path to compare against meta.
+    pub pob_input: Option<String>,
 }
 
 #[derive(Clone)]
@@ -346,6 +416,105 @@ impl Poe2Server {
         })
         .await
     }
+
+    #[tool(
+        description = "Compute live farming efficiency metrics from local Client.txt: session duration, combat zones/maps per hour, average zone clear time, hideout time %, deaths per run, and recent runs.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn farming_stats(
+        &self,
+        Parameters(params): Parameters<FarmingStatsParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        run_blocking_json("farming_stats", move || {
+            let tail_kb = params.tail_kb.unwrap_or(2048);
+            log::farming_stats(params.log_path.as_deref(), tail_kb)
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Search Path of Exile 2's official Trade2 API for gear upgrades by category, DPS, defenses, life, total elemental/chaos resistances, movement speed, and max price (Exalted/Divine). Rate-limited and returns live listings + clickable trade URL.",
+        annotations(read_only_hint = true, open_world_hint = true)
+    )]
+    async fn search_trade(
+        &self,
+        Parameters(params): Parameters<SearchTradeParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        run_blocking_json("search_trade", move || {
+            let league = params
+                .league
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| std::env::var("POE2_LEAGUE").ok())
+                .unwrap_or_else(|| "Standard".to_string());
+            let q = trade::TradeSearchQuery {
+                league,
+                category: params.category,
+                item_type: params.item_type,
+                min_dps: params.min_dps,
+                min_pdps: params.min_pdps,
+                min_edps: params.min_edps,
+                min_armour: params.min_armour,
+                min_evasion: params.min_evasion,
+                min_es: params.min_es,
+                min_spirit: params.min_spirit,
+                min_life: params.min_life,
+                min_total_ele_res: params.min_total_ele_res,
+                min_chaos_res: params.min_chaos_res,
+                min_movement_speed: params.min_movement_speed,
+                max_price_exalted: params.max_price_exalted,
+                max_price_divine: params.max_price_divine,
+                online_only: params.online_only.unwrap_or(true),
+                limit: params.limit.unwrap_or(8),
+            };
+            trade::search_trade(&q)
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Price-check a rare PoE 2 item from clipboard (Ctrl+C) or raw text by automatically generating a relaxed Trade2 search query (85% of item DPS/defenses/life/resists) and returning comparable live listings + trade URL.",
+        annotations(read_only_hint = true, open_world_hint = true)
+    )]
+    async fn price_check_rare(
+        &self,
+        Parameters(params): Parameters<PriceCheckRareParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        run_blocking_json("price_check_rare", move || {
+            let league = params
+                .league
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| std::env::var("POE2_LEAGUE").ok())
+                .unwrap_or_else(|| "Standard".to_string());
+            trade::price_check_rare(&league, params.text.as_deref(), params.limit.unwrap_or(8))
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Compare a PoB2 build (or ascendancy + main skill) against poe.ninja's PoE 2 meta build index and return league snapshots, build context, and a direct filtered poe.ninja builds URL.",
+        annotations(read_only_hint = true, open_world_hint = true)
+    )]
+    async fn compare_meta_builds(
+        &self,
+        Parameters(params): Parameters<CompareMetaBuildsParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        run_blocking_json("compare_meta_builds", move || {
+            let league = params
+                .league
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| std::env::var("POE2_LEAGUE").ok())
+                .unwrap_or_else(|| "Standard".to_string());
+            let env_dir = std::env::var("POB2_BUILDS_DIR").ok();
+            meta::compare_meta_builds(
+                &league,
+                params.ascendancy.as_deref(),
+                params.skill.as_deref(),
+                params.pob_input.as_deref(),
+                env_dir.as_deref(),
+            )
+        })
+        .await
+    }
 }
 
 #[tool_handler(router = self.tool_router)]
@@ -556,10 +725,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn server_registers_all_eleven_tools() {
+    fn server_registers_all_fifteen_tools() {
         let server = Poe2Server::new();
         let tools = server.tool_router.list_all();
-        assert_eq!(tools.len(), 11);
+        assert_eq!(tools.len(), 15);
         let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
         for expected in [
             "audit_build",
@@ -573,6 +742,10 @@ mod tests {
             "read_client_log",
             "fetch_economy",
             "fetch_ggg_character",
+            "farming_stats",
+            "search_trade",
+            "price_check_rare",
+            "compare_meta_builds",
         ] {
             assert!(
                 names.contains(&expected),

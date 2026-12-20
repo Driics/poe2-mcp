@@ -10,8 +10,38 @@ pub struct ParsedItem {
     pub requirements: Vec<String>,
     pub weapon_dps: Option<WeaponDps>,
     pub defenses: Option<ItemDefenses>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mod_summary: Option<ItemModSummary>,
     pub sockets: Option<String>,
     pub mods: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Default, Clone, PartialEq, Eq)]
+pub struct ItemModSummary {
+    pub life: i32,
+    pub fire_res: i32,
+    pub cold_res: i32,
+    pub lightning_res: i32,
+    pub chaos_res: i32,
+    pub total_ele_res: i32,
+    pub movement_speed: i32,
+    pub strength: i32,
+    pub dexterity: i32,
+    pub intelligence: i32,
+}
+
+impl ItemModSummary {
+    pub fn is_empty(&self) -> bool {
+        self.life == 0
+            && self.fire_res == 0
+            && self.cold_res == 0
+            && self.lightning_res == 0
+            && self.chaos_res == 0
+            && self.movement_speed == 0
+            && self.strength == 0
+            && self.dexterity == 0
+            && self.intelligence == 0
+    }
 }
 
 #[derive(Debug, Serialize, Default, Clone, PartialEq, Eq)]
@@ -163,6 +193,13 @@ impl ParseAccum {
             Some(self.defenses)
         };
 
+        let summary = summarize_mods(&self.mods);
+        let mod_summary = if summary.is_empty() {
+            None
+        } else {
+            Some(summary)
+        };
+
         ParsedItem {
             item_class: self.item_class,
             rarity: self.rarity,
@@ -172,6 +209,7 @@ impl ParseAccum {
             requirements: self.requirements,
             weapon_dps,
             defenses,
+            mod_summary,
             sockets: self.sockets,
             mods: self.mods,
         }
@@ -360,6 +398,110 @@ fn sum_ranges_avg(s: &str) -> f64 {
         }
     }
     total
+}
+
+fn summarize_mods(mods: &[String]) -> ItemModSummary {
+    let mut s = ItemModSummary::default();
+    for raw_mod in mods {
+        // Strip leading PoB tags like `{crafted}`, `{rune}`, `{tags:...}`
+        let mut line = raw_mod.trim();
+        while line.starts_with('{') {
+            if let Some(end) = line.find('}') {
+                line = line[end + 1..].trim();
+            } else {
+                break;
+            }
+        }
+        let low = line.to_lowercase();
+        let Some(val) = parse_first_i32(line) else {
+            continue;
+        };
+
+        if (low.contains("to maximum life") || low.contains("к максимуму здоровья"))
+            && !low.contains("minion")
+            && !low.contains("приспешник")
+        {
+            s.life += val;
+        } else if low.contains("to all elemental resistances")
+            || low.contains("к сопротивлению всем стихиям")
+        {
+            s.fire_res += val;
+            s.cold_res += val;
+            s.lightning_res += val;
+        } else if low.contains("to fire and cold resistances")
+            || low.contains("к сопротивлению огню и холоду")
+        {
+            s.fire_res += val;
+            s.cold_res += val;
+        } else if low.contains("to fire and lightning resistances")
+            || low.contains("к сопротивлению огню и молнии")
+        {
+            s.fire_res += val;
+            s.lightning_res += val;
+        } else if low.contains("to cold and lightning resistances")
+            || low.contains("к сопротивлению холоду и молнии")
+        {
+            s.cold_res += val;
+            s.lightning_res += val;
+        } else if low.contains("to fire resistance") || low.contains("к сопротивлению огню")
+        {
+            s.fire_res += val;
+        } else if low.contains("to cold resistance") || low.contains("к сопротивлению холоду")
+        {
+            s.cold_res += val;
+        } else if low.contains("to lightning resistance") || low.contains("к сопротивлению молнии")
+        {
+            s.lightning_res += val;
+        } else if low.contains("to chaos resistance") || low.contains("к сопротивлению хаосу")
+        {
+            s.chaos_res += val;
+        } else if low.contains("increased movement speed")
+            || low.contains("к скорости передвижения")
+        {
+            s.movement_speed += val;
+        } else if low.contains("to all attributes") || low.contains("ко всем характеристикам")
+        {
+            s.strength += val;
+            s.dexterity += val;
+            s.intelligence += val;
+        } else if low.contains("to strength and dexterity") || low.contains("к силе и ловкости")
+        {
+            s.strength += val;
+            s.dexterity += val;
+        } else if low.contains("to strength and intelligence")
+            || low.contains("к силе и интеллекту")
+        {
+            s.strength += val;
+            s.intelligence += val;
+        } else if low.contains("to dexterity and intelligence")
+            || low.contains("к ловкости и интеллекту")
+        {
+            s.dexterity += val;
+            s.intelligence += val;
+        } else if low.contains("to strength") || low.contains("к силе") {
+            s.strength += val;
+        } else if low.contains("to dexterity") || low.contains("к ловкости") {
+            s.dexterity += val;
+        } else if low.contains("to intelligence") || low.contains("к интеллекту") {
+            s.intelligence += val;
+        }
+    }
+    s.total_ele_res = s.fire_res + s.cold_res + s.lightning_res;
+    s
+}
+
+fn parse_first_i32(s: &str) -> Option<i32> {
+    let bytes = s.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b.is_ascii_digit() {
+            let neg = i > 0 && bytes[i - 1] == b'-';
+            let digits: String = s[i..].chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(v) = digits.parse::<i32>() {
+                return Some(if neg { -v } else { v });
+            }
+        }
+    }
+    None
 }
 
 fn round1(v: f64) -> f64 {

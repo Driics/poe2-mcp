@@ -29,6 +29,24 @@ pub struct ItemComparison {
     pub ele_dps_delta: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub defense_deltas: Option<DefenseDeltas>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mod_deltas: Option<ModDeltas>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ModDeltas {
+    pub life_delta: i32,
+    pub fire_res_delta: i32,
+    pub cold_res_delta: i32,
+    pub lightning_res_delta: i32,
+    pub chaos_res_delta: i32,
+    pub total_ele_res_delta: i32,
+    pub movement_speed_delta: i32,
+    pub str_delta: i32,
+    pub dex_delta: i32,
+    pub int_delta: i32,
 }
 
 #[derive(Debug, Serialize)]
@@ -102,6 +120,10 @@ pub fn read_and_parse_clipboard(
 
             let defense_deltas =
                 compute_defense_deltas(parsed.defenses.as_ref(), eq_parsed.defenses.as_ref());
+            let mod_deltas =
+                compute_mod_deltas(parsed.mod_summary.as_ref(), eq_parsed.mod_summary.as_ref());
+            let warnings =
+                compute_upgrade_warnings(&equipped.slot, mod_deltas.as_ref(), &build.stats);
 
             ItemComparison {
                 compared_slot: equipped.slot.clone(),
@@ -111,6 +133,8 @@ pub fn read_and_parse_clipboard(
                 phys_dps_delta,
                 ele_dps_delta,
                 defense_deltas,
+                mod_deltas,
+                warnings,
             }
         })
     } else {
@@ -324,6 +348,83 @@ pub(crate) fn translate_ru_economy_name(name: &str) -> String {
     name.trim().to_string()
 }
 
+pub(crate) fn compute_mod_deltas(
+    new_m: Option<&crate::item::ItemModSummary>,
+    old_m: Option<&crate::item::ItemModSummary>,
+) -> Option<ModDeltas> {
+    if new_m.is_none() && old_m.is_none() {
+        return None;
+    }
+    let z = crate::item::ItemModSummary::default();
+    let n = new_m.unwrap_or(&z);
+    let o = old_m.unwrap_or(&z);
+    Some(ModDeltas {
+        life_delta: n.life - o.life,
+        fire_res_delta: n.fire_res - o.fire_res,
+        cold_res_delta: n.cold_res - o.cold_res,
+        lightning_res_delta: n.lightning_res - o.lightning_res,
+        chaos_res_delta: n.chaos_res - o.chaos_res,
+        total_ele_res_delta: n.total_ele_res - o.total_ele_res,
+        movement_speed_delta: n.movement_speed - o.movement_speed,
+        str_delta: n.strength - o.strength,
+        dex_delta: n.dexterity - o.dexterity,
+        int_delta: n.intelligence - o.intelligence,
+    })
+}
+
+pub(crate) fn compute_upgrade_warnings(
+    slot: &str,
+    deltas: Option<&ModDeltas>,
+    build_stats: &std::collections::BTreeMap<String, String>,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let Some(d) = deltas else {
+        return warnings;
+    };
+
+    for (stat_key, label, delta) in [
+        ("FireResist", "Fire", d.fire_res_delta),
+        ("ColdResist", "Cold", d.cold_res_delta),
+        ("LightningResist", "Lightning", d.lightning_res_delta),
+    ] {
+        if delta < 0
+            && let Some(cur) = build_stats
+                .get(stat_key)
+                .and_then(|v| v.parse::<f64>().ok())
+        {
+            let projected = cur + delta as f64;
+            if cur >= 75.0 && projected < 75.0 {
+                warnings.push(format!(
+                    "{} Resistance would drop below 75% cap ({:.0}% -> {:.0}%).",
+                    label, cur, projected
+                ));
+            }
+        }
+    }
+
+    if slot.eq_ignore_ascii_case("Boots") && d.movement_speed_delta < 0 {
+        warnings.push(format!(
+            "Boots swap loses {}% Movement Speed.",
+            -d.movement_speed_delta
+        ));
+    }
+
+    for (attr, delta) in [
+        ("Strength", d.str_delta),
+        ("Dexterity", d.dex_delta),
+        ("Intelligence", d.int_delta),
+    ] {
+        if delta <= -15 {
+            warnings.push(format!(
+                "Loses {} {} — check gear/gem attribute requirements.",
+                -delta, attr
+            ));
+        }
+    }
+
+    warnings
+}
+
 fn round1(v: f64) -> f64 {
     (v * 10.0).round() / 10.0
 }
@@ -379,5 +480,27 @@ mod tests {
         assert_eq!(d.evasion_delta, Some(-50));
         assert_eq!(d.energy_shield_delta, None);
         assert_eq!(d.spirit_delta, Some(20));
+    }
+
+    #[test]
+    fn upgrade_warnings_flag_broken_res_cap_and_lost_movespeed() {
+        let mut stats = std::collections::BTreeMap::new();
+        stats.insert("FireResist".into(), "76".into());
+        let deltas = ModDeltas {
+            life_delta: 20,
+            fire_res_delta: -20,
+            cold_res_delta: 0,
+            lightning_res_delta: 0,
+            chaos_res_delta: 0,
+            total_ele_res_delta: -20,
+            movement_speed_delta: -10,
+            str_delta: -20,
+            dex_delta: 0,
+            int_delta: 0,
+        };
+        let warnings = compute_upgrade_warnings("Boots", Some(&deltas), &stats);
+        assert!(warnings.iter().any(|w| w.contains("Fire Resistance")));
+        assert!(warnings.iter().any(|w| w.contains("Movement Speed")));
+        assert!(warnings.iter().any(|w| w.contains("Strength")));
     }
 }

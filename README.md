@@ -11,7 +11,10 @@
 - **`price_check_clipboard`** — читает буфер обмена (`Ctrl+C` по валюте, руне, эссенции, фрагменту) и проверяет курс на публичном API `poe.ninja`.
 - **`resolve_passive_tree`** — подхватывает локальный `tree.json` из Path of Building 2, расшифровывает все взятые крупные узлы (Notables/Keystones) и ищет через BFS кратчайший путь до ближайших ячеек самоцветов и узлов по запросу (`Lightning`, `Bow`, `Accuracy`, `Movement`).
 - **`parse_item`** — парсит любую скопированную в игре (`Ctrl+C`) вещь на русском или английском и считает точный `pDPS / eDPS / chaosDPS / totalDPS`, скорость атаки, крит, требования и моды.
-- **`read_client_log`** / **`session_stats`** — читает локальный `Client.txt` и собирает сводку сессии: текущая локация, посещённые зоны, смерти по локациям, повышения уровня и входящие сообщения трейда.
+- **`read_client_log`** / **`session_stats`** / **`farming_stats`** — читает локальный `Client.txt`, собирает сводку сессии и метрики фарма (карты/час, среднее время зоны, % времени в убежище, смерти по забегам).
+- **`search_trade`** — поиск апгрейдов через официальный Trade2 API (`pathofexile.com/api/trade2`) с rate-limiter, фильтрами по DPS/защите/ХП/резистам/цене и готовой ссылкой на трейд.
+- **`price_check_rare`** — автоматическая оценка редкой вещи из буфера обмена (`Ctrl+C`) или текста через Trade2 API (ослабляет роллы на 15% и возвращает похожие лоты).
+- **`compare_meta_builds`** — сравнение билда (или Возвышения + скилла) с метой `poe.ninja` и генерация прямой отфильтрованной ссылки.
 - **`fetch_economy`** — запрашивает публичный API экономики `poe.ninja` для PoE 2 (курсы валют, рун, фрагментов).
 - **`fetch_ggg_character`** — получает живые данные персонажа через официальный GGG OAuth 2.1 API (если задан `POE_OAUTH_TOKEN`).
 
@@ -56,6 +59,7 @@ cargo build --release
 - `POE2_LEAGUE` — лига по умолчанию для `fetch_economy` и `price_check_clipboard`.
 - `POE2_CHARACTER` — имя персонажа по умолчанию для `fetch_ggg_character`.
 - `POE_OAUTH_TOKEN` — токен GGG OAuth 2.1 (`scope: account:characters`).
+- `POE_SESSION_ID` — опциональная cookie `POESESSID` для официального Trade2 API.
 - `RUST_LOG` — уровень структурированных логов в `stderr` (по умолчанию `info`, например `debug` или `poe2_mcp=debug`).
 
 ## CLI и диагностика
@@ -63,6 +67,9 @@ cargo build --release
 ```powershell
 # Проверка найденных путей (PoB2, tree.json, Client.txt, буфер обмена, env)
 cargo run -- doctor
+
+# Генерация (или автозапись с --write) конфига для MCP-клиента (antigravity | claude | cursor)
+cargo run -- init --client antigravity
 
 # Версия и справка
 cargo run -- --version

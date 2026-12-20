@@ -3,12 +3,16 @@ mod audit;
 mod clipboard;
 mod item;
 mod log;
+mod meta;
 mod pob;
 mod server;
+mod trade;
 mod tree;
 
 use rmcp::ServiceExt;
 use rmcp::transport::stdio;
+use serde_json::{Value, json};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use tracing_subscriber::EnvFilter;
 
@@ -28,6 +32,9 @@ async fn main() -> ExitCode {
             "doctor" => {
                 run_doctor();
                 return ExitCode::SUCCESS;
+            }
+            "init" | "setup" => {
+                return run_init(&args[1..]);
             }
             other => {
                 eprintln!("Unknown argument '{}'. Run `poe2-mcp --help`.", other);
@@ -74,18 +81,20 @@ fn print_help() {
 poe2-mcp {} — Local Rust MCP server for Path of Exile 2
 
 USAGE:
-    poe2-mcp              Start the MCP server over stdio (default)
-    poe2-mcp doctor       Check detected local PoB2 / tree.json / Client.txt paths & env vars
-    poe2-mcp --version    Print version
-    poe2-mcp --help       Print this help
+    poe2-mcp                                   Start the MCP server over stdio (default)
+    poe2-mcp doctor                            Check detected local PoB2 / tree.json / Client.txt paths & env vars
+    poe2-mcp init [--client NAME] [--write]    Generate (or write) MCP client config for antigravity|claude|cursor
+    poe2-mcp --version                         Print version
+    poe2-mcp --help                            Print this help
 
 ENVIRONMENT VARIABLES:
     POB2_BUILDS_DIR       Directory with Path of Building 2 .xml builds
     POB2_TREE_JSON        Explicit path to PoB2 tree.json
     POE2_CLIENT_LOG       Explicit path to Path of Exile 2 Client.txt
-    POE2_LEAGUE           Default league for poe.ninja economy queries (default: Standard)
+    POE2_LEAGUE           Default league for poe.ninja & Trade2 queries (default: Standard)
     POE2_CHARACTER        Default character name for GGG OAuth API
     POE_OAUTH_TOKEN       GGG OAuth 2.1 Bearer token (scope: account:characters)
+    POE_SESSION_ID        Optional POESESSID cookie for official Trade2 API
     RUST_LOG              Tracing filter for stderr logs (default: info)",
         env!("CARGO_PKG_VERSION")
     );
@@ -129,5 +138,160 @@ fn run_doctor() {
             println!("[INFO] POE_OAUTH_TOKEN   : set ({} chars)", t.len())
         }
         _ => println!("[INFO] POE_OAUTH_TOKEN   : (not set)"),
+    }
+
+    match std::env::var("POE_SESSION_ID") {
+        Ok(t) if !t.trim().is_empty() => {
+            println!("[INFO] POE_SESSION_ID    : set ({} chars)", t.len())
+        }
+        _ => println!("[INFO] POE_SESSION_ID    : (not set, optional for Trade2)"),
+    }
+}
+
+fn run_init(args: &[String]) -> ExitCode {
+    let mut client = "antigravity".to_string();
+    let mut write_file = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--client" | "-c" => {
+                if let Some(val) = args.get(i + 1) {
+                    client = val.to_lowercase();
+                    i += 2;
+                    continue;
+                }
+                eprintln!("Missing value for --client (expected: antigravity | claude | cursor)");
+                return ExitCode::FAILURE;
+            }
+            "--write" => {
+                write_file = true;
+                i += 1;
+            }
+            other => {
+                eprintln!(
+                    "Unknown init option '{}'. Use --client <name> [--write].",
+                    other
+                );
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    let exe_path = std::env::current_exe()
+        .map(|p| p.display().to_string().replace('\\', "/"))
+        .unwrap_or_else(|_| "poe2-mcp".to_string());
+
+    let league = std::env::var("POE2_LEAGUE").unwrap_or_else(|_| "Standard".into());
+    let server_entry = json!({
+        "command": exe_path,
+        "env": {
+            "POE2_LEAGUE": league
+        }
+    });
+
+    let config_path = resolve_client_config_path(&client);
+    if !write_file {
+        let snippet = json!({ "mcpServers": { "poe2": server_entry } });
+        println!(
+            "# MCP config snippet for '{}' ({})",
+            client,
+            config_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "config path unknown".into())
+        );
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&snippet).unwrap_or_default()
+        );
+        println!("\nPass `--write` to merge this entry automatically.");
+        return ExitCode::SUCCESS;
+    }
+
+    let Some(path) = config_path else {
+        eprintln!("Could not determine config path for client '{}'.", client);
+        return ExitCode::FAILURE;
+    };
+
+    let mut root: Value = if path.exists() {
+        match std::fs::read_to_string(&path).and_then(|s| {
+            serde_json::from_str(&s)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+        }) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!(
+                    "Failed to parse existing config '{}': {}",
+                    path.display(),
+                    e
+                );
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        json!({})
+    };
+
+    if let Some(parent) = path.parent()
+        && let Err(e) = std::fs::create_dir_all(parent)
+    {
+        eprintln!("Failed to create directory '{}': {}", parent.display(), e);
+        return ExitCode::FAILURE;
+    }
+
+    let Some(root_obj) = root.as_object_mut() else {
+        eprintln!("Existing config '{}' is not a JSON object.", path.display());
+        return ExitCode::FAILURE;
+    };
+    let servers = root_obj
+        .entry("mcpServers".to_string())
+        .or_insert_with(|| json!({}));
+    let Some(servers_obj) = servers.as_object_mut() else {
+        eprintln!("'mcpServers' in '{}' is not a JSON object.", path.display());
+        return ExitCode::FAILURE;
+    };
+    servers_obj.insert("poe2".to_string(), server_entry);
+
+    match serde_json::to_string_pretty(&root)
+        .map_err(std::io::Error::other)
+        .and_then(|s| std::fs::write(&path, s))
+    {
+        Ok(()) => {
+            println!("Updated '{}' with poe2 MCP server entry.", path.display());
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("Failed to write '{}': {}", path.display(), e);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn resolve_client_config_path(client: &str) -> Option<PathBuf> {
+    let home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .ok()
+        .map(PathBuf::from)?;
+    match client {
+        "antigravity" => Some(home.join(".gemini").join("config").join("mcp_config.json")),
+        "cursor" => Some(home.join(".cursor").join("mcp.json")),
+        "claude" => {
+            if let Ok(appdata) = std::env::var("APPDATA") {
+                Some(
+                    PathBuf::from(appdata)
+                        .join("Claude")
+                        .join("claude_desktop_config.json"),
+                )
+            } else {
+                Some(
+                    home.join("Library")
+                        .join("Application Support")
+                        .join("Claude")
+                        .join("claude_desktop_config.json"),
+                )
+            }
+        }
+        _ => None,
     }
 }
