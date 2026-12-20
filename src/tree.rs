@@ -45,6 +45,10 @@ struct RawNode {
     orbit: Option<usize>,
     #[serde(default, rename = "orbitIndex")]
     orbit_index: Option<u32>,
+    #[serde(default)]
+    group: Option<usize>,
+    #[serde(default)]
+    icon: Option<String>,
     #[serde(default, rename = "isNotable")]
     is_notable: bool,
     #[serde(default, rename = "isKeystone")]
@@ -68,20 +72,28 @@ struct RawNode {
 #[derive(Debug, Deserialize)]
 struct RawConn {
     id: u32,
+    #[serde(default)]
+    orbit: i32,
 }
 
 #[derive(Debug, Clone)]
 struct SwitchOption {
     name: Option<String>,
     stats: Vec<String>,
+    icon: Option<String>,
 }
 
 #[derive(Debug)]
 struct TreeNode {
     name: Option<String>,
     stats: Vec<String>,
+    icon: Option<String>,
     x: Option<f64>,
     y: Option<f64>,
+    group: Option<usize>,
+    group_center: Option<(f64, f64)>,
+    orbit: usize,
+    orbit_radius: f64,
     is_notable: bool,
     is_keystone: bool,
     is_jewel_socket: bool,
@@ -133,13 +145,28 @@ impl TreeNode {
         }
         &self.stats
     }
+
+    fn resolved_icon(
+        &self,
+        ascendancy_lower: Option<&str>,
+        class_lower: Option<&str>,
+    ) -> Option<&str> {
+        if let Some(opt) = self.resolve_variant(ascendancy_lower, class_lower)
+            && let Some(ref ic) = opt.icon
+        {
+            return Some(ic.as_str());
+        }
+        self.icon.as_deref()
+    }
 }
 
 #[derive(Debug)]
 struct CachedTree {
     mtime: Option<SystemTime>,
+    orbit_radii: Vec<f64>,
     nodes: HashMap<u32, TreeNode>,
     adj: HashMap<u32, Vec<u32>>,
+    conn_orbits: HashMap<(u32, u32), i32>,
 }
 
 #[derive(Debug, Serialize)]
@@ -215,6 +242,7 @@ fn load_tree_cached(path: &Path) -> Result<Arc<CachedTree>, String> {
 
     let mut nodes: HashMap<u32, TreeNode> = HashMap::with_capacity(raw.nodes.len());
     let mut adj: HashMap<u32, Vec<u32>> = HashMap::with_capacity(raw.nodes.len());
+    let mut conn_orbits: HashMap<(u32, u32), i32> = HashMap::new();
 
     for (k, node) in raw.nodes {
         let Some(id) = node.skill.or_else(|| k.parse::<u32>().ok()) else {
@@ -223,14 +251,21 @@ fn load_tree_cached(path: &Path) -> Result<Arc<CachedTree>, String> {
         for c in &node.connections {
             adj.entry(id).or_default().push(c.id);
             adj.entry(c.id).or_default().push(id);
+            if c.orbit != 0 {
+                conn_orbits.insert((id, c.id), c.orbit);
+            }
         }
-        let (x, y) = if let Some(&(gx, gy)) = group_pos_by_node.get(&id) {
-            let orb = node.orbit.unwrap_or(0);
+        let orb = node.orbit.unwrap_or(0);
+        let orb_r = orbit_radii.get(orb).copied().unwrap_or(0.0);
+        let group_center = group_pos_by_node.get(&id).copied();
+        let (x, y) = if let Some((gx, gy)) = group_center {
             let oidx = node.orbit_index.unwrap_or(0);
-            let r = orbit_radii.get(orb).copied().unwrap_or(0.0);
             let spo = skills_per_orbit.get(orb).copied().unwrap_or(1).max(1);
             let angle = 2.0 * std::f64::consts::PI * (oidx as f64) / (spo as f64);
-            (Some(gx + r * angle.sin()), Some(gy - r * angle.cos()))
+            (
+                Some(gx + orb_r * angle.sin()),
+                Some(gy - orb_r * angle.cos()),
+            )
         } else {
             (None, None)
         };
@@ -241,6 +276,7 @@ fn load_tree_cached(path: &Path) -> Result<Arc<CachedTree>, String> {
             for (cls_key, val) in map {
                 if let Some(obj) = val.as_object() {
                     let opt_name = obj.get("name").and_then(|v| v.as_str()).map(str::to_string);
+                    let opt_icon = obj.get("icon").and_then(|v| v.as_str()).map(str::to_string);
                     let opt_stats = obj
                         .get("stats")
                         .and_then(|v| v.as_array())
@@ -255,6 +291,7 @@ fn load_tree_cached(path: &Path) -> Result<Arc<CachedTree>, String> {
                         SwitchOption {
                             name: opt_name,
                             stats: opt_stats,
+                            icon: opt_icon,
                         },
                     );
                 }
@@ -265,8 +302,13 @@ fn load_tree_cached(path: &Path) -> Result<Arc<CachedTree>, String> {
             TreeNode {
                 name: node.name,
                 stats: node.stats,
+                icon: node.icon,
                 x,
                 y,
+                group: node.group,
+                group_center,
+                orbit: orb,
+                orbit_radius: orb_r,
                 is_notable: node.is_notable,
                 is_keystone: node.is_keystone,
                 is_jewel_socket: node.is_jewel_socket,
@@ -278,7 +320,13 @@ fn load_tree_cached(path: &Path) -> Result<Arc<CachedTree>, String> {
         );
     }
 
-    let parsed = Arc::new(CachedTree { mtime, nodes, adj });
+    let parsed = Arc::new(CachedTree {
+        mtime,
+        orbit_radii,
+        nodes,
+        adj,
+        conn_orbits,
+    });
 
     if let Ok(mut guard) = tree_cache().lock() {
         guard.insert(path.to_path_buf(), Arc::clone(&parsed));
@@ -572,9 +620,10 @@ pub struct PassiveTreeMapData {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub search: Option<String>,
     pub allocated_count: usize,
-    pub focus_bounds: [i32; 4], // [min_x, min_y, max_x, max_y]
+    pub focus_bounds: [i32; 4],    // [min_x, min_y, max_x, max_y]
+    pub medallions: Vec<[i32; 3]>, // [cx, cy, radius] for PoE2 cluster rings
     pub nodes: Vec<MapNode>,
-    pub edges: Vec<[u32; 2]>,
+    pub edges: Vec<[i32; 5]>, // [u, v, arc_cx, arc_cy, arc_r] (r=0 => straight)
     pub routes: Vec<MapRoute>,
 }
 
@@ -587,9 +636,125 @@ pub struct MapNode {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub stats: Vec<String>,
     pub kind: &'static str, // "small" | "notable" | "keystone" | "jewel"
+    pub theme: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
     pub alloc: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub recipe: Vec<String>,
+}
+
+fn classify_node_theme(name: &str, icon: Option<&str>, stats: &[String]) -> &'static str {
+    let mut hay = String::with_capacity(128);
+    hay.push_str(name);
+    hay.push(' ');
+    if let Some(ic) = icon {
+        hay.push_str(ic);
+        hay.push(' ');
+    }
+    for s in stats {
+        hay.push_str(s);
+        hay.push(' ');
+    }
+    let low = hay.to_lowercase();
+    if low.contains("lightning") || low.contains("shock") || low.contains("electr") {
+        "lightning"
+    } else if low.contains("cold") || low.contains("freeze") || low.contains("chill") {
+        "cold"
+    } else if low.contains("fire") || low.contains("ignite") || low.contains("burn") {
+        "fire"
+    } else if low.contains("chaos") || low.contains("poison") || low.contains("wither") {
+        "chaos"
+    } else if low.contains("maximum life")
+        || low.contains("life regen")
+        || low.contains("life flask")
+    {
+        "life"
+    } else if low.contains("energy shield") {
+        "es"
+    } else if low.contains("evasion")
+        || low.contains("deflect")
+        || low.contains("blind")
+        || low.contains("stealth")
+    {
+        "evasion"
+    } else if low.contains("armour") || low.contains("block") || low.contains("stun") {
+        "armour"
+    } else if low.contains("critical") || low.contains("crit") {
+        "crit"
+    } else if low.contains("bow")
+        || low.contains("quiver")
+        || low.contains("projectile")
+        || low.contains("crossbow")
+    {
+        "bow"
+    } else if low.contains("mana") || low.contains("spirit") {
+        "mana"
+    } else if low.contains("attribute")
+        || low.contains("dexterity")
+        || low.contains("strength")
+        || low.contains("intelligence")
+    {
+        "attr"
+    } else {
+        "default"
+    }
+}
+
+fn compute_edge_arc(
+    u: u32,
+    v: u32,
+    nu: &TreeNode,
+    nv: &TreeNode,
+    tree: &CachedTree,
+) -> (i32, i32, i32) {
+    let (Some(x1), Some(y1), Some(x2), Some(y2)) = (nu.x, nu.y, nv.x, nv.y) else {
+        return (0, 0, 0);
+    };
+
+    // 1. Explicit curved connection orbit in tree.json
+    let explicit_orb = tree
+        .conn_orbits
+        .get(&(u, v))
+        .copied()
+        .or_else(|| tree.conn_orbits.get(&(v, u)).map(|o| -o))
+        .unwrap_or(0);
+
+    if explicit_orb != 0 {
+        let abs_orb = explicit_orb.unsigned_abs() as usize;
+        let r = tree.orbit_radii.get(abs_orb).copied().unwrap_or(0.0);
+        let dx = x2 - x1;
+        let dy = y2 - y1;
+        let dist = dx.hypot(dy);
+        if r > 0.0 && dist > 1.0 && dist < 2.0 * r {
+            let mx = (x1 + x2) * 0.5;
+            let my = (y1 + y2) * 0.5;
+            let h = (r * r - (dist * 0.5) * (dist * 0.5)).max(0.0).sqrt();
+            let perp_x = -dy / dist;
+            let perp_y = dx / dist;
+            let sign = if explicit_orb > 0 { 1.0 } else { -1.0 };
+            let cx = mx + sign * perp_x * h;
+            let cy = my + sign * perp_y * h;
+            return (cx.round() as i32, cy.round() as i32, r.round() as i32);
+        }
+    }
+
+    // 2. Same group & same orbit => smooth circular orbit arc
+    if nu.group.is_some()
+        && nu.group == nv.group
+        && nu.orbit > 0
+        && nu.orbit == nv.orbit
+        && nu.orbit_radius > 0.0
+        && let Some((gx, gy)) = nu.group_center
+    {
+        return (
+            gx.round() as i32,
+            gy.round() as i32,
+            nu.orbit_radius.round() as i32,
+        );
+    }
+
+    (0, 0, 0)
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -827,6 +992,7 @@ pub fn build_passive_tree_map(
 
     let mut included_ids: HashSet<u32> = HashSet::new();
     let mut map_nodes: Vec<MapNode> = Vec::new();
+    let mut group_medallions: HashMap<usize, (f64, f64, f64, usize)> = HashMap::new();
     for (&id, n) in &tree.nodes {
         if n.is_only_image || n.ascendancy_name.is_some() {
             continue;
@@ -836,6 +1002,16 @@ pub fn build_passive_tree_map(
         };
         if must_include.contains(&id) || (x >= bx0 && x <= bx1 && y >= by0 && y <= by1) {
             included_ids.insert(id);
+            if let (Some(gid), Some((gx, gy))) = (n.group, n.group_center)
+                && n.orbit_radius > 0.0
+                && n.orbit_radius <= 520.0
+            {
+                let entry = group_medallions
+                    .entry(gid)
+                    .or_insert((gx, gy, n.orbit_radius, 0));
+                entry.2 = entry.2.max(n.orbit_radius);
+                entry.3 += 1;
+            }
             let kind = if n.is_keystone {
                 "keystone"
             } else if n.is_notable {
@@ -845,24 +1021,47 @@ pub fn build_passive_tree_map(
             } else {
                 "small"
             };
+            let resolved_name = n
+                .resolved_name(asc_low.as_deref(), cls_low.as_deref())
+                .unwrap_or("");
+            let resolved_stats = n.resolved_stats(asc_low.as_deref(), cls_low.as_deref());
+            let resolved_icon = n.resolved_icon(asc_low.as_deref(), cls_low.as_deref());
+            let theme = classify_node_theme(resolved_name, resolved_icon, resolved_stats);
+            let compact_icon = resolved_icon.map(|ic| {
+                let no_ext = ic.strip_suffix(".dds").unwrap_or(ic);
+                no_ext
+                    .strip_prefix("Art/2DArt/SkillIcons/")
+                    .unwrap_or(no_ext)
+                    .to_string()
+            });
             map_nodes.push(MapNode {
                 id,
                 x: x.round() as i32,
                 y: y.round() as i32,
-                name: n
-                    .resolved_name(asc_low.as_deref(), cls_low.as_deref())
-                    .unwrap_or("")
-                    .to_string(),
-                stats: n
-                    .resolved_stats(asc_low.as_deref(), cls_low.as_deref())
-                    .to_vec(),
+                name: resolved_name.to_string(),
+                stats: resolved_stats.to_vec(),
                 kind,
+                theme,
+                icon: compact_icon,
                 alloc: allocated_set.contains(&id),
                 recipe: n.recipe.clone(),
             });
         }
     }
     map_nodes.sort_by_key(|n| n.id);
+
+    let mut medallions: Vec<[i32; 3]> = group_medallions
+        .into_values()
+        .filter(|(_, _, _, cnt)| *cnt >= 2)
+        .map(|(gx, gy, r, _)| {
+            [
+                gx.round() as i32,
+                gy.round() as i32,
+                (r + 55.0).round() as i32,
+            ]
+        })
+        .collect();
+    medallions.sort();
 
     let mut edge_set: HashSet<(u32, u32)> = HashSet::new();
     for &u in &included_ids {
@@ -874,7 +1073,15 @@ pub fn build_passive_tree_map(
             }
         }
     }
-    let mut edges: Vec<[u32; 2]> = edge_set.into_iter().map(|(u, v)| [u, v]).collect();
+    let mut edges: Vec<[i32; 5]> = edge_set
+        .into_iter()
+        .filter_map(|(u, v)| {
+            let nu = tree.nodes.get(&u)?;
+            let nv = tree.nodes.get(&v)?;
+            let (cx, cy, r) = compute_edge_arc(u, v, nu, nv, &tree);
+            Some([u as i32, v as i32, cx, cy, r])
+        })
+        .collect();
     edges.sort();
 
     Ok(PassiveTreeMapData {
@@ -890,6 +1097,7 @@ pub fn build_passive_tree_map(
             (max_x + 500.0).round() as i32,
             (max_y + 500.0).round() as i32,
         ],
+        medallions,
         nodes: map_nodes,
         edges,
         routes,

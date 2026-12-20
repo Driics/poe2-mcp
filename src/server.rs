@@ -908,7 +908,15 @@ impl ServerHandler for Poe2Server {
         );
         tree_app_res.mime_type = Some("text/html;profile=mcp-app".into());
         let mut ui_meta = serde_json::Map::new();
-        ui_meta.insert("ui".into(), serde_json::json!({ "prefersBorder": false }));
+        ui_meta.insert(
+            "ui".into(),
+            serde_json::json!({
+                "prefersBorder": false,
+                "csp": {
+                    "resourceDomains": ["https://cdn.poe2db.tw"]
+                }
+            }),
+        );
         tree_app_res.meta = Some(MetaObject(ui_meta));
 
         Ok(ListResourcesResult::with_all_items(vec![

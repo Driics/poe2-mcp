@@ -2,6 +2,16 @@
 
 All notable changes to `poe2-mcp` are documented in this file.
 
+## [1.2.1] - 2026-12-20
+
+### Improved
+- **Authentic PoE 2 / poe.ninja Visuals for Interactive Passive Tree MCP App (`src/tree.rs`, `assets/passive_tree_app.html`)**:
+  - True curved orbital arcs (`connections[].orbit` + same-group circular arcs) matching the in-game PoE 2 tree geometry.
+  - Engraved bronze-obsidian cluster medallions (`medallions`) behind skill clusters.
+  - Three-pass golden-amber bloomed allocated paths and theme-colored ornate node bezels (octagonal Keystones, double-ringed Notables, diamond Jewel Sockets, element/defense inner glows).
+  - Real Path of Exile 2 passive skill `.webp` icons (including class-specific `isSwitchable` icons) loaded directly inside sculpted bronze-gold bezels via `cdn.poe2db.tw` (with MCP App CSP `resourceDomains` and automatic offline vector sigil fallback).
+  - Diegetic `Sanctum` HUD: 96% unobstructed full-bleed canvas, Central Class Wheel at `(0, 0)`, floating bronze top pill dock with animated route command palette, contextual bottom-right route stepper (`‹`/`›`), and authentic PoE 2 tooltips with serif titles and classic mod-blue (`#88aaff`) stat lines.
+
 ## [1.2.0] - 2026-12-20
 
 ### Added
