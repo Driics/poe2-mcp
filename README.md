@@ -7,6 +7,7 @@
 [![CI](https://github.com/Driics/poe2-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/Driics/poe2-mcp/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/Driics/poe2-mcp)](https://github.com/Driics/poe2-mcp/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![M8ven Verified](https://m8ven.ai/badge/mcp/driics-poe2-mcp-vu9uaj?variant=verified&v=23dfab55fb31e86258cea58ac7748103)](https://m8ven.ai/mcp/driics-poe2-mcp-vu9uaj?s=readme)
 
 *Read this in [Russian (Русский)](README.ru.md).*
 
